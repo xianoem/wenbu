@@ -136,8 +136,17 @@ export class Background extends Context.Service<
         )
       })
 
+      // Windows can report one button press twice, so the first press takes the answer away.
       const reply = Effect.fn('Background.reply')(function* (id: string, button: number) {
-        const action = (yield* Ref.get(replies)).get(id)?.[button]
+        const buttons = yield* Ref.modify(replies, (current) => {
+          const next = new Map(current)
+
+          next.delete(id)
+
+          return [current.get(id), next] as const
+        })
+
+        const action = buttons?.[button]
 
         if (action instanceof NoticeRun) {
           yield* action.run

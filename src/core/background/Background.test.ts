@@ -143,4 +143,28 @@ describe('Background', () => {
       assert.strictEqual(yield* Ref.get(pressed), 'download')
     }).pipe(Effect.provide(TestLayer), Effect.scoped),
   )
+
+  it.effect('answers a notification once when Windows reports the press twice', () =>
+    Effect.gen(function* () {
+      const background = yield* Background
+      const notices = yield* background.notices
+      const runs = yield* Ref.make(0)
+
+      yield* background.notify({
+        kind: 'answer',
+        title: 'Download this gallery?',
+        body: '',
+        buttons: [
+          new NoticeRun({ label: 'Download', run: Ref.update(runs, (count) => count + 1) }),
+        ],
+      })
+
+      const [shown] = yield* notices.pipe(Stream.take(1), Stream.runCollect)
+
+      yield* background.reply(shown?.id ?? '', 0)
+      yield* background.reply(shown?.id ?? '', 0)
+
+      assert.strictEqual(yield* Ref.get(runs), 1)
+    }).pipe(Effect.provide(TestLayer), Effect.scoped),
+  )
 })
