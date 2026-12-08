@@ -19,6 +19,8 @@ export const downloadsAtom = Core.runtime.atom(
   ),
 )
 
+export const previewGalleryAtom = Core.mutation('previewGallery')
+
 export const startDownloadAtom = Core.mutation('startDownload')
 
 export const resumeDownloadAtom = Core.mutation('resumeDownload')

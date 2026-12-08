@@ -146,12 +146,92 @@ export const DownloadProblem = Schema.Struct({
 
 export type DownloadProblem = typeof DownloadProblem.Type
 
+/** A run of pages in the gallery's own numbering, both ends included. */
+export const Chapter = Schema.Struct({
+  from: Schema.Int,
+  to: Schema.Int,
+  name: Schema.optional(Schema.String),
+})
+
+export type Chapter = typeof Chapter.Type
+
+export const chapterName = (chapter: Chapter) => {
+  const name = chapter.name?.trim() ?? ''
+
+  if (name !== '') {
+    return name
+  }
+
+  return `Pages ${chapter.from}–${chapter.to}`
+}
+
+export const chapterPages = (chapter: Chapter) => chapter.to - chapter.from + 1
+
+export interface ChapterIssue {
+  readonly index: number
+  readonly message: string
+}
+
+const issueOf = (
+  chapter: Chapter,
+  index: number,
+  chapters: ReadonlyArray<Chapter>,
+  total: number | undefined,
+) => {
+  if (!Number.isInteger(chapter.from) || chapter.from < 1) {
+    return 'Start at page 1 or later.'
+  }
+
+  if (!Number.isInteger(chapter.to) || chapter.to < chapter.from) {
+    return 'This chapter ends before it starts.'
+  }
+
+  if (total !== undefined && chapter.to > total) {
+    return `This gallery ends at page ${total}.`
+  }
+
+  const earlier = chapters.slice(0, index)
+  const overlap = earlier.find((other) => other.from <= chapter.to && chapter.from <= other.to)
+
+  if (overlap !== undefined) {
+    return `This chapter shares pages with “${chapterName(overlap)}”.`
+  }
+
+  const name = chapterName(chapter).toLowerCase()
+
+  if (earlier.some((other) => chapterName(other).toLowerCase() === name)) {
+    return 'Another chapter has this name.'
+  }
+
+  return undefined
+}
+
+/** `total` is the gallery's page count, when it is known. */
+export const chapterIssues = (
+  chapters: ReadonlyArray<Chapter>,
+  total: number | undefined,
+): ReadonlyArray<ChapterIssue> =>
+  chapters.flatMap((chapter, index) => {
+    const message = issueOf(chapter, index, chapters, total)
+
+    return message === undefined ? [] : [{ index, message }]
+  })
+
+export const GalleryPreview = Schema.Struct({
+  source: SourceId,
+  title: Schema.String,
+  pages: Schema.Int,
+})
+
+export type GalleryPreview = typeof GalleryPreview.Type
+
 export class DownloadJob extends Schema.Class<DownloadJob>('DownloadJob')({
   id: Schema.String,
   url: Schema.String,
   source: SourceId,
   title: Schema.String,
   folder: Schema.optional(Schema.String),
+  chapters: Schema.optional(Schema.Array(Chapter)),
   status: DownloadStatus,
   attempt: Schema.Int,
   pages: Schema.Struct({ total: Schema.optional(Schema.Int), done: Schema.Int }),
@@ -180,7 +260,14 @@ export const canResume = (job: DownloadJob) =>
   job.status === 'failed' || job.status === 'cancelled' || job.status === 'interrupted'
 
 export class DownloadError extends Schema.TaggedError<DownloadError>()('DownloadError', {
-  reason: Schema.Literals(['invalid', 'not-found', 'conflict', 'disabled', 'no-folder']),
+  reason: Schema.Literals([
+    'invalid',
+    'not-found',
+    'conflict',
+    'disabled',
+    'no-folder',
+    'unavailable',
+  ]),
   message: Schema.String,
   field: Schema.optional(Schema.String),
 }) {}
@@ -197,8 +284,13 @@ export class DownloadsRpc extends RpcGroup.make(
     error: DownloadError,
   }),
   Rpc.make('watchDownloads', { success: DownloadsState, stream: true }),
-  Rpc.make('startDownload', {
+  Rpc.make('previewGallery', {
     payload: { url: Schema.String },
+    success: GalleryPreview,
+    error: DownloadError,
+  }),
+  Rpc.make('startDownload', {
+    payload: { url: Schema.String, chapters: Schema.optional(Schema.Array(Chapter)) },
     success: Schema.String,
     error: DownloadError,
   }),

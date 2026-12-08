@@ -63,6 +63,18 @@ export interface Gallery {
   readonly pages: ReadonlyArray<GalleryPage>
 }
 
+export interface GallerySummary {
+  readonly title: string
+  readonly titleJapanese: Option.Option<string>
+  readonly pages: number
+}
+
+export const summaryOf = (gallery: Gallery): GallerySummary => ({
+  title: gallery.title,
+  titleJapanese: gallery.titleJapanese,
+  pages: gallery.pages.length,
+})
+
 export interface CheckResult {
   readonly detail?: string
   readonly session?: Session
@@ -88,6 +100,11 @@ export interface GallerySource {
     url: URL,
     context: SourceContext,
   ) => Effect.Effect<Gallery, SourceProblem, HttpClient.HttpClient>
+  /** For sources whose `resolve` is slow; the rest are summarised from `resolve`. */
+  readonly describe?: (
+    url: URL,
+    context: SourceContext,
+  ) => Effect.Effect<GallerySummary, SourceProblem, HttpClient.HttpClient>
   readonly check: (
     context: SourceContext,
   ) => Effect.Effect<CheckResult, SourceProblem, HttpClient.HttpClient>

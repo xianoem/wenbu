@@ -24,6 +24,9 @@ import { KeyValueStore } from 'effect/persistence'
 import { SqlClient, SqlSchema } from 'effect/sql'
 import {
   canResume,
+  type Chapter,
+  chapterIssues,
+  chapterName,
   defaultDownloadSettings,
   DownloadError,
   DownloadJob,
@@ -46,16 +49,19 @@ import { MangaTranslation } from '../manga/MangaTranslation'
 import { ClipboardLinks } from './ClipboardLinks'
 import { ExHentai } from './ExHentai'
 import {
+  chapterDetails,
   extensionFor,
   galleryDetails,
   galleryFolder,
   detailsFile,
   encodeDetails,
   pageStem,
+  safeName,
   savedPages,
   titleFor,
 } from './GalleryFiles'
 import {
+  type Gallery,
   type GalleryPage,
   type GallerySource,
   type ImageRequest,
@@ -64,6 +70,7 @@ import {
   Session,
   type SourceContext,
   SourceProblem,
+  summaryOf,
 } from './GallerySource'
 import { HDoujin } from './HDoujin'
 import { Hitomi } from './Hitomi'
@@ -107,12 +114,16 @@ const activityOf = (job: DownloadJob): ActivityItem => ({
 
 const pagesText = (count: number) => (count === 1 ? '1 page' : `${count} pages`)
 
-const finishedNotice = (job: DownloadJob, translate: NoticeRun | undefined): Notice => {
-  if (job.folder === undefined) {
+const finishedNotice = (
+  job: DownloadJob,
+  readFolder: string | undefined,
+  translate: NoticeRun | undefined,
+): Notice => {
+  if (job.folder === undefined || readFolder === undefined) {
     return { kind: 'downloads', title: `${job.title} is downloaded`, body: '', buttons: [] }
   }
 
-  const target = OpenGallery.make({ folder: job.folder, page: 0, version: 'original' })
+  const target = OpenGallery.make({ folder: readFolder, page: 0, version: 'original' })
 
   return {
     kind: 'downloads',
@@ -145,6 +156,32 @@ const parseLink = (text: string) => {
     ? Option.some(url)
     : Option.none()
 }
+
+const chapterProblem = (chapters: ReadonlyArray<Chapter>, total: number | undefined) => {
+  const [issue] = chapterIssues(chapters, total)
+
+  return issue === undefined ? undefined : `Chapter ${issue.index + 1}: ${issue.message}`
+}
+
+/** One folder of pages: the whole gallery, or one chapter inside the gallery's folder. */
+interface Part {
+  readonly folder: string
+  readonly first: number
+  readonly pages: ReadonlyArray<GalleryPage>
+  readonly chapter: Chapter | undefined
+}
+
+interface PageFile {
+  readonly page: GalleryPage
+  readonly folder: string
+  readonly stem: string
+  readonly saved: boolean
+}
+
+const describe = (source: GallerySource, url: URL, context: SourceContext) =>
+  source.describe === undefined
+    ? Effect.map(source.resolve(url, context), (gallery) => summaryOf(gallery))
+    : source.describe(url, context)
 
 const withoutProgress = (job: DownloadJob) => {
   const {
@@ -201,6 +238,62 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
         ),
       })
     })
+
+    const chapterFolder = (folder: string, chapter: Chapter) =>
+      path.join(folder, safeName(chapterName(chapter)))
+
+    const readFolder = (job: DownloadJob) => {
+      const first = job.chapters?.[0]
+
+      if (job.folder === undefined || first === undefined) {
+        return job.folder
+      }
+
+      return chapterFolder(job.folder, first)
+    }
+
+    const partsOf = (
+      folder: string,
+      gallery: Gallery,
+      chapters: ReadonlyArray<Chapter> | undefined,
+    ): ReadonlyArray<Part> => {
+      if (chapters === undefined) {
+        return [{ folder, first: 1, pages: gallery.pages, chapter: undefined }]
+      }
+
+      return chapters.map((chapter) => ({
+        folder: chapterFolder(folder, chapter),
+        first: chapter.from,
+        pages: gallery.pages.filter(
+          (page) => page.number >= chapter.from && page.number <= chapter.to,
+        ),
+        chapter,
+      }))
+    }
+
+    const pageFiles = (part: Part) =>
+      Effect.map(savedPages(part.folder), (saved) =>
+        part.pages.map((page): PageFile => {
+          const number = page.number - part.first + 1
+
+          return {
+            page,
+            folder: part.folder,
+            stem: pageStem(number, part.pages.length),
+            saved: saved.has(number),
+          }
+        }),
+      )
+
+    const folderBytes = (folder: string) =>
+      Effect.flatMap(fs.readDirectory(folder), (names) =>
+        Effect.forEach(names, (name) =>
+          fs.stat(path.join(folder, name)).pipe(
+            Effect.map((info) => (info.type === 'File' ? Number(info.size) : 0)),
+            Effect.orElseSucceed(() => 0),
+          ),
+        ),
+      ).pipe(Effect.map((sizes) => sizes.reduce((sum, size) => sum + size, 0)))
 
     const userAgent = yield* Config.String('WENBU_USER_AGENT').pipe(Config.withDefault(chromeAgent))
 
@@ -431,22 +524,32 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
       })
 
       const gallery = yield* withRetries(id, source.resolve(new URL(job.url), context))
+
+      const outOfRange =
+        job.chapters === undefined ? undefined : chapterProblem(job.chapters, gallery.pages.length)
+
+      if (outOfRange !== undefined) {
+        return yield* new SourceProblem({ reason: 'failed', message: outOfRange })
+      }
+
       const folder = job.folder ?? galleryFolder(path, settings, job.source, gallery)
+      const parts = partsOf(folder, gallery, job.chapters)
 
       yield* disk.ensure(folder, nextFileBytes)
-      yield* fs.makeDirectory(folder, { recursive: true })
 
-      const saved = yield* savedPages(folder)
-      const total = gallery.pages.length
+      yield* Effect.forEach(parts, (part) => fs.makeDirectory(part.folder, { recursive: true }), {
+        discard: true,
+      })
 
-      const savedBytes = yield* Effect.forEach(yield* fs.readDirectory(folder), (name) =>
-        fs.stat(path.join(folder, name)).pipe(
-          Effect.map((info) => (info.type === 'File' ? Number(info.size) : 0)),
-          Effect.orElseSucceed(() => 0),
-        ),
-      ).pipe(Effect.map((sizes) => sizes.reduce((sum, size) => sum + size, 0)))
+      const files = (yield* Effect.forEach(parts, (part) => pageFiles(part))).flat()
+      const total = files.length
 
-      let done = gallery.pages.filter((page) => saved.has(page.number)).length
+      const savedBytes = yield* Effect.map(
+        Effect.forEach(parts, (part) => folderBytes(part.folder)),
+        (sizes) => sizes.reduce((sum, size) => sum + size, 0),
+      )
+
+      let done = files.filter((file) => file.saved).length
       let bytes = savedBytes
       let pagesNow = 0
       let bytesNow = 0
@@ -465,11 +568,21 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
       yield* persist(id)
 
       if (settings.saveDetails) {
-        const details = yield* encodeDetails(
-          galleryDetails(gallery, job.source, job.url, yield* now),
-        )
+        const downloadedAt = yield* now
 
-        yield* fs.writeFileString(path.join(folder, detailsFile), `${details}\n`)
+        yield* Effect.forEach(
+          parts,
+          (part) =>
+            Effect.flatMap(
+              encodeDetails(
+                part.chapter === undefined
+                  ? galleryDetails(gallery, job.source, job.url, downloadedAt)
+                  : chapterDetails(gallery, job.source, job.url, downloadedAt, part.chapter),
+              ),
+              (details) => fs.writeFileString(path.join(part.folder, detailsFile), `${details}\n`),
+            ),
+          { discard: true },
+        )
       }
 
       const progress = Effect.gen(function* () {
@@ -535,12 +648,11 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
         }
       })
 
-      const savePage = (page: GalleryPage, lower: boolean) =>
+      const savePage = ({ page, folder: target, stem }: PageFile, lower: boolean) =>
         Effect.gen(function* () {
           const request = yield* page.image(lower)
           const response = yield* imageResponse(request, context, page.number)
-          const stem = pageStem(page.number, total)
-          const part = path.join(folder, `${stem}.part`)
+          const part = path.join(target, `${stem}.part`)
           let size = 0
 
           yield* response.stream.pipe(
@@ -575,10 +687,10 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
 
           const extension = extensionFor(response.headers['content-type'], request.url)
 
-          return { part, file: path.join(folder, `${stem}.${extension}`), size }
+          return { part, file: path.join(target, `${stem}.${extension}`), size }
         })
 
-      const downloadPage = Effect.fnUntraced(function* (page: GalleryPage) {
+      const downloadPage = Effect.fnUntraced(function* (page: PageFile) {
         yield* disk.ensure(folder, nextFileBytes)
 
         const file = yield* withRetries(id, savePage(page, reduced)).pipe(
@@ -598,7 +710,7 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
         yield* persist(id)
       })
 
-      const todo = gallery.pages.filter((page) => !saved.has(page.number))
+      const todo = files.filter((file) => !file.saved)
 
       yield* setActivity(id, undefined)
 
@@ -652,7 +764,7 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
       const job = (yield* SubscriptionRef.get(jobs)).find((candidate) => candidate.id === id)
 
       if (status === 'finished' && job !== undefined) {
-        yield* background.notify(finishedNotice(job, yield* translateButton(job)))
+        yield* background.notify(finishedNotice(job, readFolder(job), yield* translateButton(job)))
       }
 
       yield* (status === 'failed' ? Effect.logWarning : Effect.logInfo)('Download finished').pipe(
@@ -759,16 +871,7 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
       }),
     )
 
-    const start = Effect.fn('Downloads.start')(function* (text: string) {
-      const settings = yield* getSettings
-
-      if (settings.folder === '') {
-        return yield* new DownloadError({
-          reason: 'no-folder',
-          message: 'Choose a download folder in Settings › Downloads first.',
-        })
-      }
-
+    const linkSource = Effect.fnUntraced(function* (text: string, settings: DownloadSettings) {
       const url = yield* Option.match(parseLink(text), {
         onNone: () => Effect.fail(invalid('url', 'Paste a gallery link starting with https://.')),
         onSome: Effect.succeed,
@@ -790,6 +893,56 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
         })
       }
 
+      return { url, source }
+    })
+
+    const preview = Effect.fn('Downloads.preview')(function* (text: string) {
+      const settings = yield* getSettings
+      const { url, source } = yield* linkSource(text, settings)
+      const context = contextFor(source.id, settings)
+
+      const summary = yield* describe(source, url, context).pipe(
+        Effect.catchTag('SourceProblem', (failure) =>
+          Effect.andThen(
+            failure.reason === 'sign-in' ? markExpired(source.id, failure.message) : Effect.void,
+            Effect.fail(
+              new DownloadError({
+                reason: failure.reason === 'not-found' ? 'not-found' : 'unavailable',
+                message: failure.message,
+              }),
+            ),
+          ),
+        ),
+      )
+
+      return { source: source.id, title: titleFor(summary, settings), pages: summary.pages }
+    })
+
+    const start = Effect.fn('Downloads.start')(function* (
+      text: string,
+      chapters: ReadonlyArray<Chapter> | undefined,
+    ) {
+      const settings = yield* getSettings
+
+      if (settings.folder === '') {
+        return yield* new DownloadError({
+          reason: 'no-folder',
+          message: 'Choose a download folder in Settings › Downloads first.',
+        })
+      }
+
+      const { url, source } = yield* linkSource(text, settings)
+
+      if (chapters !== undefined && chapters.length === 0) {
+        return yield* invalid('chapters', 'Add a chapter, or download the whole gallery.')
+      }
+
+      const wrongChapter = chapters === undefined ? undefined : chapterProblem(chapters, undefined)
+
+      if (wrongChapter !== undefined) {
+        return yield* invalid('chapters', wrongChapter)
+      }
+
       const all = yield* SubscriptionRef.get(jobs)
 
       if (all.some((job) => job.url === url.href && isActive(job.status))) {
@@ -804,6 +957,9 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
         url: url.href,
         source: source.id,
         title: url.href,
+        ...(chapters === undefined
+          ? {}
+          : { chapters: chapters.toSorted((left, right) => left.from - right.from) }),
         status: 'queued',
         attempt: 1,
         pages: { done: 0 },
@@ -1019,7 +1175,7 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
     )
 
     const startFromNotice = (url: URL, source: SourceId) =>
-      start(url.href).pipe(
+      start(url.href, undefined).pipe(
         Effect.andThen(
           background.notify({
             kind: 'answer',
@@ -1084,7 +1240,8 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
         Stream.zipLatest(SubscriptionRef.changes(jobs), SubscriptionRef.changes(accounts)).pipe(
           Stream.map(([all, sourceAccounts]) => ({ jobs: all, accounts: sourceAccounts })),
         ),
-      startDownload: ({ url }) => start(url),
+      previewGallery: ({ url }) => preview(url).pipe(Effect.provideContext(services)),
+      startDownload: ({ url, chapters }) => start(url, chapters),
       resumeDownload: ({ jobId }) => resume(jobId),
       cancelDownload: ({ jobId }) => cancel(jobId),
       removeDownload: ({ jobId }) => remove(jobId),

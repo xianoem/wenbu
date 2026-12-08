@@ -1,5 +1,12 @@
 import { Effect, FileSystem, Option, type Path, Schema } from 'effect'
-import { type DownloadSettings, sourceName, type SourceId } from '#contract/Downloads'
+import {
+  type Chapter,
+  chapterName,
+  chapterPages,
+  type DownloadSettings,
+  sourceName,
+  type SourceId,
+} from '#contract/Downloads'
 import type { Gallery } from './GallerySource'
 
 const reserved = /^(con|prn|aux|nul|com\d|lpt\d)$/i
@@ -23,7 +30,10 @@ export const safeName = (text: string) => {
   return reserved.test(cleaned) ? `${cleaned}_` : cleaned
 }
 
-export const titleFor = (gallery: Gallery, settings: DownloadSettings) =>
+export const titleFor = (
+  gallery: Pick<Gallery, 'title' | 'titleJapanese'>,
+  settings: DownloadSettings,
+) =>
   settings.titleLanguage === 'japanese'
     ? Option.getOrElse(gallery.titleJapanese, () => gallery.title)
     : gallery.title
@@ -104,6 +114,9 @@ export const GalleryDetails = Schema.Struct({
   tags: Schema.Array(Schema.String),
   pages: Schema.Int,
   downloadedAt: Schema.String,
+  chapterOf: Schema.optional(
+    Schema.Struct({ title: Schema.String, from: Schema.Int, to: Schema.Int }),
+  ),
 })
 
 export const encodeDetails = Schema.encodeEffect(Schema.fromJsonString(GalleryDetails))
@@ -123,4 +136,19 @@ export const galleryDetails = (
   tags: gallery.tags,
   pages: gallery.pages.length,
   downloadedAt,
+})
+
+/** A chapter folder describes itself, so Galleries shows its name instead of the gallery's. */
+export const chapterDetails = (
+  gallery: Gallery,
+  source: SourceId,
+  url: string,
+  downloadedAt: string,
+  chapter: Chapter,
+): typeof GalleryDetails.Type => ({
+  ...galleryDetails(gallery, source, url, downloadedAt),
+  title: chapterName(chapter),
+  titleJapanese: null,
+  pages: chapterPages(chapter),
+  chapterOf: { title: gallery.title, from: chapter.from, to: chapter.to },
 })

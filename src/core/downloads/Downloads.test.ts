@@ -21,7 +21,7 @@ import {
 import { KeyValueStore } from 'effect/persistence'
 import { RpcTest } from 'effect/rpc'
 import { SqlClient } from 'effect/sql'
-import { defaultBackgroundSettings } from '#contract/Background'
+import { defaultBackgroundSettings, OpenGallery } from '#contract/Background'
 import { ClipboardLink, SourceSession } from '#contract/CoreMessages'
 import {
   canResume,
@@ -298,6 +298,218 @@ describe('Downloads', () => {
       const details = yield* fs.readFileString(path.join(gallery, 'info.json'))
 
       assert.include(details, '"artists":["koari"]')
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  )
+
+  it.live('reads a gallery’s title and page count without downloading pages', () =>
+    Effect.gen(function* () {
+      const { client, requests } = yield* setup({ route: nhentai })
+      const preview = yield* client.previewGallery({ url: 'https://nhentai.net/g/123/' })
+
+      assert.deepStrictEqual(preview, { source: 'nhentai', title: 'Summer: Festival', pages: 3 })
+      assert.isFalse(requests.some((url) => url.includes('/galleries/9/')))
+
+      const missing = yield* Effect.flip(client.previewGallery({ url: 'https://nhentai.net/g/9/' }))
+      const unsupported = yield* Effect.flip(client.previewGallery({ url: 'https://example.com/' }))
+
+      assert.strictEqual(missing.reason, 'not-found')
+      assert.strictEqual(unsupported.reason, 'invalid')
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  )
+
+  it.live('previews an ExHentai gallery from its first page alone', () =>
+    Effect.gen(function* () {
+      const long: Route = (url) =>
+        url.startsWith('https://e-hentai.org/g/777/')
+          ? html(exGallery.replace('2 pages', '40 pages'))
+          : undefined
+
+      const { client, requests } = yield* setup({ route: long })
+
+      const preview = yield* client.previewGallery({
+        url: 'https://e-hentai.org/g/777/0123456789/',
+      })
+
+      assert.deepStrictEqual(preview, { source: 'exhentai', title: 'Office & Diaries', pages: 40 })
+      assert.deepStrictEqual(requests, ['https://e-hentai.org/g/777/0123456789/'])
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  )
+
+  it.live('downloads only the chosen chapters, each into its own folder', () =>
+    Effect.gen(function* () {
+      const { client, folder, path, fs, requests, settle } = yield* setup({ route: nhentai })
+
+      const id = yield* client.startDownload({
+        url: 'https://nhentai.net/g/123/',
+        chapters: [
+          { from: 3, to: 3 },
+          { from: 1, to: 1, name: 'Opening' },
+        ],
+      })
+
+      const job = yield* settle(id)
+      const gallery = path.join(folder, 'Summer Festival')
+
+      assert.strictEqual(job.status, 'finished')
+      assert.strictEqual(job.folder, gallery)
+      assert.deepStrictEqual(job.pages, { total: 2, done: 2 })
+
+      assert.deepStrictEqual(job.chapters, [
+        { from: 1, to: 1, name: 'Opening' },
+        { from: 3, to: 3 },
+      ])
+
+      assert.deepStrictEqual((yield* fs.readDirectory(gallery)).toSorted(), [
+        'Opening',
+        'Pages 3–3',
+      ])
+
+      assert.deepStrictEqual((yield* fs.readDirectory(path.join(gallery, 'Opening'))).toSorted(), [
+        '001.jpg',
+        'info.json',
+      ])
+
+      assert.deepStrictEqual(
+        (yield* fs.readDirectory(path.join(gallery, 'Pages 3–3'))).toSorted(),
+        ['001.jpg', 'info.json'],
+      )
+
+      const details = yield* fs.readFileString(path.join(gallery, 'Opening', 'info.json'))
+
+      assert.include(details, '"title":"Opening"')
+      assert.include(details, '"pages":1')
+      assert.isFalse(requests.some((url) => url.endsWith('/9/2.png')))
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  )
+
+  it.live('offers to translate every chapter of a chapter download at once', () =>
+    Effect.gen(function* () {
+      const { client, settle, background, mangaTranslation, folder, path } = yield* setup({
+        route: nhentai,
+      })
+
+      const translated: Array<string> = []
+
+      yield* mangaTranslation.register({
+        ready: Effect.succeed(true),
+        translate: (gallery) => Effect.sync(() => translated.push(gallery)),
+      })
+
+      const notices = yield* background.notices
+
+      yield* settle(
+        yield* client.startDownload({
+          url: 'https://nhentai.net/g/123/',
+          chapters: [
+            { from: 1, to: 1 },
+            { from: 3, to: 3 },
+          ],
+        }),
+      )
+
+      const [shown] = yield* notices.pipe(Stream.take(1), Stream.runCollect)
+
+      assert.deepStrictEqual(
+        shown?.buttons.map((button) => button.label),
+        ['Translate', 'Read'],
+      )
+
+      yield* background.reply(shown?.id ?? '', 0)
+
+      assert.deepStrictEqual(translated, [path.join(folder, 'Summer Festival')])
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  )
+
+  it.live('opens the first chapter from the finished notice', () =>
+    Effect.gen(function* () {
+      const { client, settle, background, folder, path } = yield* setup({ route: nhentai })
+      const notices = yield* background.notices
+
+      yield* settle(
+        yield* client.startDownload({
+          url: 'https://nhentai.net/g/123/',
+          chapters: [{ from: 2, to: 3, name: 'Finale' }],
+        }),
+      )
+
+      const [shown] = yield* notices.pipe(Stream.take(1), Stream.runCollect)
+
+      assert.strictEqual(shown?.body, '2 pages · in Galleries')
+
+      assert.deepStrictEqual(
+        shown?.buttons.map((button) => button.label),
+        ['Read', 'Show in folder'],
+      )
+
+      assert.deepStrictEqual(
+        shown?.target,
+        OpenGallery.make({
+          folder: path.join(folder, 'Summer Festival', 'Finale'),
+          page: 0,
+          version: 'original',
+        }),
+      )
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  )
+
+  it.live('resumes a chapter from the next page that is not saved yet', () =>
+    Effect.gen(function* () {
+      const { client, folder, path, fs, requests, settle } = yield* setup({ route: nhentai })
+      const chapter = path.join(folder, 'Summer Festival', 'Finale')
+
+      yield* fs.makeDirectory(chapter, { recursive: true })
+      yield* fs.writeFile(path.join(chapter, '001.png'), new Uint8Array([9]))
+
+      const job = yield* settle(
+        yield* client.startDownload({
+          url: 'https://nhentai.net/g/123/',
+          chapters: [{ from: 2, to: 3, name: 'Finale' }],
+        }),
+      )
+
+      const images = requests.filter((url) => url.includes('.nhentai.net/galleries/'))
+
+      assert.deepStrictEqual(job.pages, { total: 2, done: 2 })
+
+      assert.deepStrictEqual(
+        images.map((url) => url.slice(-5)),
+        ['3.jpg'],
+      )
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  )
+
+  it.live('refuses chapters that overlap or run past the last page', () =>
+    Effect.gen(function* () {
+      const { client, settle } = yield* setup({ route: nhentai })
+
+      const overlap = yield* Effect.flip(
+        client.startDownload({
+          url: 'https://nhentai.net/g/123/',
+          chapters: [
+            { from: 1, to: 2 },
+            { from: 2, to: 3 },
+          ],
+        }),
+      )
+
+      const none = yield* Effect.flip(
+        client.startDownload({ url: 'https://nhentai.net/g/123/', chapters: [] }),
+      )
+
+      assert.strictEqual(overlap.reason, 'invalid')
+      assert.strictEqual(overlap.field, 'chapters')
+      assert.strictEqual(overlap.message, 'Chapter 2: This chapter shares pages with “Pages 1–2”.')
+      assert.strictEqual(none.reason, 'invalid')
+
+      const job = yield* settle(
+        yield* client.startDownload({
+          url: 'https://nhentai.net/g/123/',
+          chapters: [{ from: 2, to: 9 }],
+        }),
+      )
+
+      assert.strictEqual(job.status, 'failed')
+      assert.strictEqual(job.problem?.message, 'Chapter 1: This gallery ends at page 3.')
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   )
 

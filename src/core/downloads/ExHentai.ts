@@ -230,6 +230,37 @@ export const visitExHentai = Effect.fnUntraced(function* (context: SourceContext
   return yield* problem('failed', 'exhentai.org kept redirecting Wenbu. Try again later.')
 })
 
+const firstListing = Effect.fnUntraced(function* (url: URL, context: SourceContext) {
+  const [, gid = '', token = ''] = galleryPattern.exec(url.pathname) ?? []
+  const root = rootFor(context)
+  const galleryUrl = `${root}/g/${gid}/${token}/`
+
+  const first = yield* fetchPage(galleryUrl, context).pipe(
+    Effect.catchTag('SourceProblem', (error) =>
+      error.reason === 'not-found' && url.hostname.startsWith('ex') && root !== url.origin
+        ? Effect.fail(
+            problem(
+              'sign-in',
+              'This gallery is only on ExHentai. Sign in with an account that can open it.',
+            ),
+          )
+        : Effect.fail(error),
+    ),
+  )
+
+  if (/Key missing|Gallery not found|Gallery Not Available|has been removed/i.test(first)) {
+    return yield* problem('not-found', 'ExHentai has no gallery at this link.')
+  }
+
+  return { gid, root, galleryUrl, listing: parseGallery(first, gid) }
+})
+
+const listingTitle = (listing: GalleryListing, gid: string) =>
+  Option.getOrElse(
+    Option.orElse(listing.title, () => listing.titleJapanese),
+    () => `Gallery ${gid}`,
+  )
+
 export const ExHentai: GallerySource = {
   id: 'exhentai',
   matches: (url) => sourceHosts.exhentai.test(url.hostname) && galleryPattern.test(url.pathname),
@@ -245,28 +276,7 @@ export const ExHentai: GallerySource = {
   },
   resolve: (url, context) =>
     Effect.gen(function* () {
-      const [, gid = '', token = ''] = galleryPattern.exec(url.pathname) ?? []
-      const root = rootFor(context)
-      const galleryUrl = `${root}/g/${gid}/${token}/`
-
-      const first = yield* fetchPage(galleryUrl, context).pipe(
-        Effect.catchTag('SourceProblem', (error) =>
-          error.reason === 'not-found' && url.hostname.startsWith('ex') && root !== url.origin
-            ? Effect.fail(
-                problem(
-                  'sign-in',
-                  'This gallery is only on ExHentai. Sign in with an account that can open it.',
-                ),
-              )
-            : Effect.fail(error),
-        ),
-      )
-
-      if (/Key missing|Gallery not found|Gallery Not Available|has been removed/i.test(first)) {
-        return yield* problem('not-found', 'ExHentai has no gallery at this link.')
-      }
-
-      const listing = parseGallery(first, gid)
+      const { gid, root, galleryUrl, listing } = yield* firstListing(url, context)
       const keys = new Map(listing.links)
 
       for (let index = 1; keys.size < listing.length; index++) {
@@ -286,10 +296,7 @@ export const ExHentai: GallerySource = {
 
       return {
         id: gid,
-        title: Option.getOrElse(
-          Option.orElse(listing.title, () => listing.titleJapanese),
-          () => `Gallery ${gid}`,
-        ),
+        title: listingTitle(listing, gid),
         titleJapanese: listing.titleJapanese,
         tags: listing.tags,
         artists: listing.tags
@@ -300,6 +307,12 @@ export const ExHentai: GallerySource = {
           .map(([number, key]) => makePage(root, gid, number, key, context)),
       }
     }),
+  describe: (url, context) =>
+    Effect.map(firstListing(url, context), ({ gid, listing }) => ({
+      title: listingTitle(listing, gid),
+      titleJapanese: listing.titleJapanese,
+      pages: listing.length,
+    })),
   check: (context) =>
     Effect.gen(function* () {
       if (Option.isNone(context.session) || !isSignedIn(context.session)) {

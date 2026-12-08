@@ -2,6 +2,7 @@ import { useAtomSet, useAtomValue } from '@effect/atom-react'
 import {
   ArrowDownIcon,
   ArrowSquareOutIcon,
+  BookOpenTextIcon,
   ClipboardIcon,
   DownloadSimpleIcon,
   FolderIcon,
@@ -17,6 +18,7 @@ import {
   type DownloadJob,
   type DownloadSettings,
   type DownloadsState,
+  type GalleryPreview,
   isActive,
   sources,
 } from '#contract/Downloads'
@@ -37,8 +39,14 @@ import { Popover, PopoverContent, PopoverTrigger } from '#ui/popover'
 import { ScrollArea } from '#ui/scroll-area'
 import { cancelMangaRunAtom, mangaRunsAtom, startMangaRunAtom } from '../manga/manga'
 import { ActiveRow } from './components/ActiveRow'
+import { ChapterStep } from './components/ChapterStep'
 import { PastRow } from './components/PastRow'
-import { downloadSettingsAtom, downloadsAtom, startDownloadAtom } from './downloads'
+import {
+  downloadSettingsAtom,
+  downloadsAtom,
+  previewGalleryAtom,
+  startDownloadAtom,
+} from './downloads'
 import { formatSpeed } from './utils/downloadText'
 
 function SectionLabel({ label, count }: { readonly label: string; readonly count: number }) {
@@ -101,12 +109,16 @@ function DownloadsContent({
   readonly onOpenSettings: () => void
 }) {
   const start = useAtomSet(startDownloadAtom, { mode: 'promiseExit' })
+  const previewGallery = useAtomSet(previewGalleryAtom, { mode: 'promiseExit' })
   const startManga = useAtomSet(startMangaRunAtom, { mode: 'promiseExit' })
   const cancelManga = useAtomSet(cancelMangaRunAtom)
   const mangaRunsResult = useAtomValue(mangaRunsAtom)
   const [url, setUrl] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | undefined>(undefined)
+
+  const [step, setStep] = useState<{ readonly url: string; readonly preview: GalleryPreview }>()
+
   const active = state.jobs.filter((job) => isActive(job.status))
   const past = state.jobs.filter((job) => !isActive(job.status))
 
@@ -141,12 +153,49 @@ function DownloadsContent({
     setError(formErrorOf(exit)?.message)
   }
 
+  const openChapters = async () => {
+    const link = url.trim()
+
+    if (link === '' || busy) {
+      return
+    }
+
+    setBusy(true)
+    setError(undefined)
+
+    const exit = await previewGallery({ payload: { url: link } })
+
+    setBusy(false)
+
+    if (Exit.isSuccess(exit)) {
+      setStep({ url: link, preview: exit.value })
+
+      return
+    }
+
+    setError(formErrorOf(exit)?.message)
+  }
+
   const translate = async (folder: string) => {
     setError(undefined)
 
     const exit = await startManga({ payload: { folder } })
 
     setError(formErrorOf(exit)?.message)
+  }
+
+  if (step !== undefined) {
+    return (
+      <ChapterStep
+        url={step.url}
+        preview={step.preview}
+        onBack={() => setStep(undefined)}
+        onStarted={() => {
+          setStep(undefined)
+          setUrl('')
+        }}
+      />
+    )
   }
 
   return (
@@ -178,6 +227,15 @@ function DownloadsContent({
           </InputGroupAddon>
         )}
         <InputGroupAddon align="inline-end">
+          <InputGroupButton
+            variant="secondary"
+            className="rounded-full px-3"
+            disabled={url.trim() === '' || busy}
+            onClick={() => void openChapters()}
+          >
+            <BookOpenTextIcon />
+            Chapters
+          </InputGroupButton>
           <InputGroupButton
             variant="default"
             className="rounded-full px-3"
