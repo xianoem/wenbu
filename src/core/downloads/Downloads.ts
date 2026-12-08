@@ -790,60 +790,62 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
       id: string,
       source: SourceId,
     ): Effect.Effect<void, never, HttpClient.HttpClient | FileSystem.FileSystem> =>
-      execute(id).pipe(
-        Effect.matchCauseEffect({
-          onSuccess: () => finish(id, 'finished'),
-          onFailure: (cause) => {
-            if (Cause.hasInterruptsOnly(cause)) {
-              // Only a cancel is the user's; when Wenbu quits, the next start marks it interrupted.
-              return cancelling.has(id) ? finish(id, 'cancelled') : Effect.void
-            }
+      // The ending runs even after a cancel interrupts the work, so the job never stays active.
+      Effect.uninterruptibleMask((restore) =>
+        restore(execute(id)).pipe(
+          Effect.matchCauseEffect({
+            onSuccess: () => finish(id, 'finished'),
+            onFailure: (cause) => {
+              if (Cause.hasInterruptsOnly(cause)) {
+                // Only a cancel is the user's; when Wenbu quits, the next start marks it interrupted.
+                return cancelling.has(id) ? finish(id, 'cancelled') : Effect.void
+              }
 
-            const error = Cause.findErrorOption(cause)
+              const error = Cause.findErrorOption(cause)
 
-            if (Option.isNone(error)) {
+              if (Option.isNone(error)) {
+                return Effect.andThen(
+                  Effect.logError('Download failed unexpectedly', cause),
+                  finish(id, 'failed', { reason: 'failed', message: 'Something went wrong.' }),
+                )
+              }
+
+              const failure = error.value
+
+              if (Schema.is(Declined)(failure)) {
+                return finish(id, 'cancelled')
+              }
+
+              if (Schema.is(SourceProblem)(failure)) {
+                const problem = { reason: failure.reason, message: failure.message }
+
+                return failure.reason === 'sign-in'
+                  ? Effect.andThen(
+                      markExpired(source, failure.message),
+                      finish(id, 'failed', problem),
+                    )
+                  : finish(id, 'failed', problem)
+              }
+
+              if (Schema.is(NotEnoughSpace)(failure)) {
+                return finish(id, 'failed', {
+                  reason: 'disk',
+                  message: failure.message,
+                  space: failure.shortfall,
+                })
+              }
+
               return Effect.andThen(
-                Effect.logError('Download failed unexpectedly', cause),
-                finish(id, 'failed', { reason: 'failed', message: 'Something went wrong.' }),
+                Effect.logWarning('Download could not save pages', cause),
+                finish(id, 'failed', {
+                  reason: 'disk',
+                  message: 'Wenbu could not save the pages. Check the download folder.',
+                }),
               )
-            }
-
-            const failure = error.value
-
-            if (Schema.is(Declined)(failure)) {
-              return finish(id, 'cancelled')
-            }
-
-            if (Schema.is(SourceProblem)(failure)) {
-              const problem = { reason: failure.reason, message: failure.message }
-
-              return failure.reason === 'sign-in'
-                ? Effect.andThen(
-                    markExpired(source, failure.message),
-                    finish(id, 'failed', problem),
-                  )
-                : finish(id, 'failed', problem)
-            }
-
-            if (Schema.is(NotEnoughSpace)(failure)) {
-              return finish(id, 'failed', {
-                reason: 'disk',
-                message: failure.message,
-                space: failure.shortfall,
-              })
-            }
-
-            return Effect.andThen(
-              Effect.logWarning('Download could not save pages', cause),
-              finish(id, 'failed', {
-                reason: 'disk',
-                message: 'Wenbu could not save the pages. Check the download folder.',
-              }),
-            )
-          },
-        }),
-        Effect.ensuring(Effect.suspend(() => pump)),
-      )
+            },
+          }),
+        ),
+      ).pipe(Effect.ensuring(Effect.suspend(() => pump)))
 
     const pump: Effect.Effect<void> = pumpLock.withPermits(1)(
       Effect.gen(function* () {

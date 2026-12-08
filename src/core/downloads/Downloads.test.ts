@@ -43,7 +43,7 @@ import { DownloadsRpcLive } from './Downloads'
 import { Pacing } from './GallerySource'
 import { SignInWindows } from './SignInWindows'
 
-type Reply = Response | 'offline' | undefined
+type Reply = Response | 'offline' | 'silent' | undefined
 
 type Route = (url: string, request: HttpClientRequest.HttpClientRequest) => Reply
 
@@ -148,6 +148,10 @@ const fakeHttp = (route: Route, requests: Array<string>) =>
       requests.push(request.url)
 
       const reply = route(request.url, request)
+
+      if (reply === 'silent') {
+        return Effect.never
+      }
 
       if (reply === 'offline') {
         return Effect.fail(
@@ -804,6 +808,23 @@ describe('Downloads', () => {
         (yield* fs.readDirectory(path.join(folder, 'Office & Diaries'))).toSorted(),
         ['001.webp', '002.webp', 'info.json'],
       )
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  )
+
+  it.live('cancels a download that is still reading the gallery', () =>
+    Effect.gen(function* () {
+      const { client, until, settle } = yield* setup({ route: () => 'silent' })
+      const id = yield* client.startDownload({ url: 'https://nhentai.net/g/123/' })
+
+      yield* until((state) =>
+        state.jobs.some((job) => job.id === id && job.activity === 'Reading the gallery'),
+      )
+
+      yield* client.cancelDownload({ jobId: id })
+
+      const job = yield* settle(id)
+
+      assert.strictEqual(job.status, 'cancelled')
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   )
 
