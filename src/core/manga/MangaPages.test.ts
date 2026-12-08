@@ -41,6 +41,44 @@ describe('listPages', () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
 
+  it.effect('saves each subfolder’s translations beside its own pages', () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path
+
+      const folder = yield* withFolder([
+        'Opening/001.jpg',
+        'Opening/translated/001.jpg',
+        'Opening/editor-output/001.png',
+        'Finale/001.jpg',
+      ])
+
+      const { outputFolder, pages } = yield* listPages(folder, settings)
+
+      expect(
+        pages.map((page) => [
+          page.name,
+          path.relative(folder, page.output).replaceAll('\\', '/'),
+          page.translated,
+        ]),
+      ).toEqual([
+        ['Finale/001.jpg', 'Finale/translated/001.jpg', false],
+        ['Opening/001.jpg', 'Opening/translated/001.jpg', true],
+      ])
+
+      expect(outputFolder).toBe(folder)
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+
+  it.effect('names the one output folder of a gallery without subfolders', () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path
+      const folder = yield* withFolder(['1.jpg', '2.jpg'])
+      const { outputFolder } = yield* listPages(folder, settings)
+
+      expect(outputFolder).toBe(path.join(folder, 'translated'))
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+
   it.effect("leaves out the manga editor's output", () =>
     Effect.gen(function* () {
       const folder = yield* withFolder([

@@ -18,6 +18,7 @@ import {
 } from 'effect'
 import { KeyValueStore } from 'effect/persistence'
 import { RpcTest } from 'effect/rpc'
+import { OpenGallery } from '#contract/Background'
 import { defaultMangaSettings, MangaRpc, type MangaRun, type MangaSettings } from '#contract/Manga'
 import type { Plugin } from '#contract/Plugins'
 import { NotEnoughSpace, reserveBytes } from '#contract/Storage'
@@ -347,6 +348,39 @@ describe('Manga', () => {
 
       expect(shown?.title).toMatch(/is translated$/)
       expect(shown?.body).toBe('3 of 3 pages')
+    }),
+  )
+
+  test(
+    'translates a folder of chapters into each chapter and opens the first one',
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const { client, root, settle, withPreset, background } = yield* setup()
+      const anthology = path.join(root, 'anthology')
+      const notices = yield* background.notices
+
+      for (const chapter of ['Opening', 'Finale']) {
+        yield* fs.makeDirectory(path.join(anthology, chapter), { recursive: true })
+        yield* fs.writeFileString(path.join(anthology, chapter, '1.jpg'), '')
+      }
+
+      yield* withPreset()
+
+      const run = yield* settle(yield* client.startMangaRun({ folder: anthology }))
+      const [shown] = yield* notices.pipe(Stream.take(1), Stream.runCollect)
+
+      expect(run).toMatchObject({ status: 'translated', outputFolder: anthology })
+
+      expect(shown?.target).toEqual(
+        OpenGallery.make({
+          folder: path.join(anthology, 'Finale'),
+          page: 0,
+          version: 'translated',
+        }),
+      )
+
+      expect(shown?.buttons.at(-1)).toMatchObject({ path: anthology })
     }),
   )
 

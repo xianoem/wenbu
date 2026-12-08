@@ -148,6 +148,8 @@ export class MangaRun extends Schema.Class<MangaRun>('MangaRun')({
   id: Schema.String,
   folder: Schema.String,
   outputFolder: Schema.String,
+  /** The first gallery to open, when the folder holds chapter folders instead of pages. */
+  readFolder: Schema.optional(Schema.String),
   status: MangaRunStatus,
   startedAt: Schema.String,
   finishedAt: Schema.optional(Schema.String),

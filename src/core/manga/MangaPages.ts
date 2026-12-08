@@ -30,8 +30,16 @@ const naturally = new Intl.Collator('en', { numeric: true, sensitivity: 'base' }
 
 export const editorOutputFolder = 'editor-output'
 
-const isInside = (entry: string, folder: string) =>
-  entry === folder || entry.startsWith(`${folder}/`)
+/** Where a run's translations go: one folder, or the gallery itself when its subfolders each get one. */
+const sharedOutput = (outputs: ReadonlyArray<string>, folder: string, fallback: string) => {
+  const [only, ...others] = outputs
+
+  if (only === undefined) {
+    return fallback
+  }
+
+  return others.length === 0 ? only : folder
+}
 
 export const isValidFolderName = (name: string) =>
   name.trim() !== '' && !/[\\/:*?"<>|]/.test(name) && name.trim() !== '.' && name.trim() !== '..'
@@ -64,28 +72,28 @@ export const listPages = Effect.fn('MangaPages.listPages')(function* (
       ),
     )
 
-  const outputPrefix = settings.outputFolderName.toLowerCase()
+  const skipped = new Set([settings.outputFolderName.toLowerCase(), editorOutputFolder])
 
   const names = entries
     .map((entry) => entry.replaceAll('\\', '/'))
     .filter((entry) => {
       const lower = entry.toLowerCase()
+      const folders = lower.split('/').slice(0, -1)
 
-      return (
-        pageExtensions.has(path.extname(lower)) &&
-        !isInside(lower, outputPrefix) &&
-        !isInside(lower, editorOutputFolder)
-      )
+      return pageExtensions.has(path.extname(lower)) && !folders.some((name) => skipped.has(name))
     })
     .toSorted((left, right) => naturally.compare(left, right))
 
+  // Each subfolder is its own gallery, so its translations go beside its own pages.
   const pages = yield* Effect.forEach(names, (name) =>
     Effect.gen(function* () {
       const extension = path.extname(name).toLowerCase()
-      const stem = name.slice(0, name.length - path.extname(name).length)
+      const stem = path.basename(name, path.extname(name))
 
       const output = path.join(
-        outputFolder,
+        folder,
+        path.dirname(name),
+        settings.outputFolderName,
         `${stem}${outputExtension(extension, settings.outputFormat)}`,
       )
 
@@ -95,5 +103,7 @@ export const listPages = Effect.fn('MangaPages.listPages')(function* (
     }),
   )
 
-  return { outputFolder, pages }
+  const outputs = [...new Set(pages.map((page) => path.dirname(page.output)))]
+
+  return { outputFolder: sharedOutput(outputs, folder, outputFolder), pages }
 })

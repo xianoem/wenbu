@@ -518,7 +518,12 @@ export const MangaRpcLive = MangaRpc.toLayer(
     const runNotice = (run: MangaRun): Notice => {
       const name = Context.get(files, Path.Path).basename(run.folder)
       const pages = `${run.pages.done} of ${run.pages.total} pages`
-      const target = OpenGallery.make({ folder: run.folder, page: 0, version: 'translated' })
+
+      const target = OpenGallery.make({
+        folder: run.readFolder ?? run.folder,
+        page: 0,
+        version: 'translated',
+      })
 
       if (run.status === 'translated' || run.status === 'partial') {
         return {
@@ -660,10 +665,13 @@ export const MangaRpcLive = MangaRpc.toLayer(
 
       yield* disk.ensure(outputFolder, 2 * sourceBytes.reduce((sum, size) => sum + size, 0))
 
+      const firstGallery = Context.get(files, Path.Path).dirname(pages[0]?.source ?? folder)
+
       const run = MangaRun.make({
         id: yield* Effect.orDie(crypto.randomUUIDv7()),
         folder: folder.trim(),
         outputFolder,
+        ...(outputFolder === folder.trim() ? { readFolder: firstGallery } : {}),
         status: 'running',
         startedAt: yield* now,
         presetName: `${preset.presetName} · ${preset.modelName}`,
