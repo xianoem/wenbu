@@ -1,5 +1,31 @@
 [
   {
+    "version": "0.9.0",
+    "date": "2026-12-08",
+    "changes": [
+      {
+        "kind": "fixed",
+        "area": "downloads",
+        "text": "Cancel a download that is still reading the gallery"
+      },
+      {
+        "kind": "new",
+        "area": "downloads",
+        "text": "Download chosen chapters of a gallery"
+      },
+      {
+        "kind": "fixed",
+        "area": "manga",
+        "text": "Save translations beside each subfolder's pages"
+      },
+      {
+        "kind": "fixed",
+        "area": "app",
+        "text": "Run a notification button once per press"
+      }
+    ]
+  },
+  {
     "version": "0.8.1",
     "date": "2026-11-27",
     "changes": [
