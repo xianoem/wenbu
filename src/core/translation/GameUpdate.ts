@@ -24,6 +24,7 @@ const dataFolders: Record<GameEngine, string> = {
   'rpg-maker-vx': 'Data',
   'rpg-maker-xp': 'Data',
   'wolf-rpg': 'Data',
+  tinkerbell: '',
   windows: '',
 }
 
@@ -34,6 +35,7 @@ const systemFiles: Record<GameEngine, string> = {
   'rpg-maker-vx': 'Data/System.rvdata',
   'rpg-maker-xp': 'Data/System.rxdata',
   'wolf-rpg': 'Data.wolf',
+  tinkerbell: 'Arc01.dat',
   windows: '',
 }
 

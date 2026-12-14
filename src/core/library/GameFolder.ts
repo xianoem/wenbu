@@ -3,6 +3,8 @@ import { type GameEngine, GameCandidate, isTranslatable, LibraryError } from '#c
 import { GameData } from '../rpgmaker/GameData'
 import { rankPrograms } from './GamePrograms'
 import { textProfile } from '../rpgmaker/TextProfile'
+import { isIndexHeader } from '../tinkerbell/TinkerBellArchive'
+import { indexFile, scriptArchive } from '../tinkerbell/TinkerBellData'
 
 const SystemTitle = Schema.Struct({ gameTitle: Schema.optional(Schema.String) })
 
@@ -73,6 +75,25 @@ export const isWolfFolder = Effect.fnUntraced(function* (folderPath: string) {
     Effect.map(Effect.forEach(names, exists), (found) => found.includes(true))
 
   return (yield* anyOf(wolfPrograms)) && (yield* anyOf(wolfMarkers))
+})
+
+/** Cyberworks TinkerBell games keep their scripts in `Arc04.dat`, listed by the index `Arc01.dat`. */
+export const isTinkerBellFolder = Effect.fnUntraced(function* (folderPath: string) {
+  const fs = yield* FileSystem.FileSystem
+  const path = yield* Path.Path
+
+  if (
+    !(yield* fs
+      .exists(path.join(folderPath, scriptArchive))
+      .pipe(Effect.orElseSucceed(() => false)))
+  ) {
+    return false
+  }
+
+  return yield* fs.readFile(path.join(folderPath, indexFile)).pipe(
+    Effect.map((index) => isIndexHeader(index)),
+    Effect.orElseSucceed(() => false),
+  )
 })
 
 export const inspectFolder = Effect.fn('GameFolder.inspect')(function* (input: string) {
@@ -147,6 +168,10 @@ export const inspectFolder = Effect.fn('GameFolder.inspect')(function* (input: s
 
     if (yield* isWolfFolder(folderPath)) {
       return 'wolf-rpg'
+    }
+
+    if (yield* isTinkerBellFolder(folderPath)) {
+      return 'tinkerbell'
     }
 
     return 'windows'

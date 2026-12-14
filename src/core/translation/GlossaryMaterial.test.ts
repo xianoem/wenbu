@@ -2,6 +2,9 @@ import { describe, expect, it } from '@effect/vitest'
 import type { GameGlossaryEntry } from '#contract/GameGlossary'
 import type { RpgData } from '../rpgmaker/RpgData'
 import type { TextEntry } from '../rpgmaker/TextEntries'
+import { sceneScript } from '../tinkerbell/TestTinkerBellGame'
+import { readScript } from '../tinkerbell/TinkerBellScript'
+import { scriptText } from '../tinkerbell/TinkerBellText'
 import { decodeWolfData } from '../wolf/WolfText'
 import {
   candidateNames,
@@ -246,5 +249,19 @@ describe('WOLF RPG material', () => {
         isMaterialFile,
       ),
     ).toEqual([true, true, true, false])
+  })
+})
+
+describe('TinkerBell material', () => {
+  it('reads who says each message from the name line above it', () => {
+    const collector = collectMaterial()
+
+    expect(isMaterialFile('scripts/0002')).toBe(true)
+
+    collector.add('scripts/0002', scriptText(readScript(sceneScript)))
+
+    expect([...collector.material().speakers]).toEqual([
+      ['scripts/0002::/messages/0/body', { name: '弥生' }],
+    ])
   })
 })

@@ -93,12 +93,18 @@ const wolfVisible = (part: string) =>
     .replace(/\\[A-Za-z]+\[[^\]]*\]/g, '')
     .replace(/\\[A-Za-z]+[+-]?|\\[.|!^<>-]/g, '')
 
-export const visibleText = (text: string, engine?: GameEngine) =>
+export const visibleText = (text: string, engine?: GameEngine) => {
+  // TinkerBell draws its text as it is written.
+  if (engine === 'tinkerbell') {
+    return text
+  }
+
   // `\\` draws one backslash, so codes are only looked for between them.
-  text
+  return text
     .split('\\\\')
     .map((part) => (engine === 'wolf-rpg' ? wolfVisible(part) : rpgMakerVisible(part)))
     .join('\\')
+}
 
 const fullWidth = /[ᄀ-ᅟ⺀-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦　-ヿ]/
 
@@ -106,7 +112,19 @@ const narrow = /[il.,:;!|'`I1()[\]{} ]/
 
 const wide = /[mwMW@%]/
 
-const widthOf = (character: string, fontSize: number) => {
+/** TinkerBell draws ASCII and half-width kana in cells of this share of a full-width one. */
+const tinkerBellCell = 25 / 36
+
+const tinkerBellNarrow = /[\u0020-\u007e\uff61-\uff9f]/
+
+const tinkerBellWidthOf = (character: string, fontSize: number) =>
+  tinkerBellNarrow.test(character) ? fontSize * tinkerBellCell : fontSize
+
+const widthOf = (character: string, fontSize: number, engine?: GameEngine) => {
+  if (engine === 'tinkerbell') {
+    return tinkerBellWidthOf(character, fontSize)
+  }
+
   if (fullWidth.test(character)) {
     return fontSize
   }
@@ -127,18 +145,20 @@ const widthOf = (character: string, fontSize: number) => {
 }
 
 // WOLF draws its icons as a character, which its visible text already stands in for.
+const drawsIcons = (engine?: GameEngine) => engine !== 'wolf-rpg' && engine !== 'tinkerbell'
+
 const exactWidth = (line: string, fontSize: number, engine?: GameEngine) => {
-  const parts = engine === 'wolf-rpg' ? [line] : line.split(/(\\I\[\d+\])/i)
+  const parts = drawsIcons(engine) ? line.split(/(\\I\[\d+\])/i) : [line]
   let width = 0
 
   for (const part of parts) {
-    if (engine !== 'wolf-rpg' && /^\\I\[\d+\]$/i.test(part)) {
+    if (drawsIcons(engine) && /^\\I\[\d+\]$/i.test(part)) {
       width += iconWidth
       continue
     }
 
     for (const character of visibleText(part, engine)) {
-      width += widthOf(character, fontSize)
+      width += widthOf(character, fontSize, engine)
     }
   }
 
@@ -162,10 +182,30 @@ export interface Fit {
   readonly lines: ReadonlyArray<FitLine>
   readonly overflowPx: number
   readonly extraLines: number
+  /** The width of a typical Latin character, which a line's character budget is counted in. */
+  readonly characterWidth: number
 }
 
 /** WOLF games have no fixed window size, so each game's is measured in ems and drawn at this size. */
 const wolfFontSize = 24
+
+/** TinkerBell draws a full-width character 36 px wide in a 1280×720 window. */
+const tinkerBellFontSize = 36
+
+/**
+ * Its message window holds four lines, name included. The game starts a new row as soon as one
+ * reaches 1048 px, so a line that fills it is followed by an empty one: lines stay under that.
+ */
+export const tinkerBellWindow: MessageWindow = { width: 29, lines: 4 }
+
+/** Choices start a third of the way across and are cut off at the screen's edge, not wrapped. */
+const tinkerBellChoice: MessageWindow = { width: 21.25, lines: 1 }
+
+const emSizeOf = (engine: GameEngine) =>
+  engine === 'tinkerbell' ? tinkerBellFontSize : wolfFontSize
+
+const characterWidthOf = (fontSize: number, engine?: GameEngine) =>
+  engine === 'tinkerbell' ? fontSize * tinkerBellCell : fontSize * 0.52
 
 /** Ends the place of a message that a name line above it says who speaks. */
 export const speakerMark = ', said by '
@@ -191,7 +231,7 @@ const splitToWidth = (word: string, fits: (text: string) => boolean) => {
 }
 
 const wrapToWidth = (line: string, maxWidth: number, engine: GameEngine) => {
-  const fits = (text: string) => exactWidth(text, wolfFontSize, engine) <= maxWidth
+  const fits = (text: string) => exactWidth(text, emSizeOf(engine), engine) <= maxWidth
   const lines: Array<string> = []
   let current = ''
 
@@ -233,9 +273,14 @@ const maxLinesOf = (window: MessageWindow, named: boolean) =>
  * Lays a translated message out in a measured window: its own line breaks are kept while they
  * fit, otherwise it becomes one paragraph, which takes the fewest lines.
  */
-export const wrapMessage = (text: string, window: MessageWindow, named: boolean) => {
-  const maxWidth = window.width * wolfFontSize
-  const wrap = (line: string) => wrapToWidth(line, maxWidth, 'wolf-rpg')
+export const wrapMessage = (
+  text: string,
+  window: MessageWindow,
+  named: boolean,
+  engine: GameEngine = 'wolf-rpg',
+) => {
+  const maxWidth = window.width * emSizeOf(engine)
+  const wrap = (line: string) => wrapToWidth(line, maxWidth, engine)
   const kept = nonEmptyLines(text).flatMap((line) => wrap(line))
 
   if (kept.length <= maxLinesOf(window, named)) {
@@ -277,18 +322,24 @@ export const messageWindowOf = (
   }
 }
 
-const wolfFit = (context: string, text: string, window: MessageWindow | undefined) => {
+const messageFit = (
+  context: string,
+  text: string,
+  window: MessageWindow | undefined,
+  engine: GameEngine,
+) => {
   if (kindOf(context) !== 'message' || window === undefined) {
     return undefined
   }
 
+  const fontSize = emSizeOf(engine)
   const named = context.includes(speakerMark)
   const maxLines = maxLinesOf(window, named)
-  const maxWidth = Math.round(window.width * wolfFontSize)
+  const maxWidth = Math.round(window.width * fontSize)
 
-  const lines = wrapMessage(text, window, named).map((line) => ({
+  const lines = wrapMessage(text, window, named, engine).map((line) => ({
     text: line,
-    width: measure(line, wolfFontSize, 'wolf-rpg'),
+    width: measure(line, fontSize, engine),
   }))
 
   const overflowPx = Math.max(0, ...lines.map((line) => line.width - maxWidth))
@@ -297,14 +348,45 @@ const wolfFit = (context: string, text: string, window: MessageWindow | undefine
   return {
     kind: 'message',
     status: overflowPx > 0 || extraLines > 0 ? 'too-long' : 'fits',
-    fontSize: wolfFontSize,
+    fontSize,
     maxWidth,
     maxLines,
     lines,
     overflowPx,
     extraLines,
+    characterWidth: characterWidthOf(fontSize, engine),
   } satisfies Fit
 }
+
+const tinkerBellChoiceFit = (text: string): Fit => {
+  const fontSize = tinkerBellFontSize
+  const maxWidth = Math.round(tinkerBellChoice.width * fontSize)
+
+  const lines = text
+    .split('\n')
+    .map((line) => ({ text: line, width: measure(line, fontSize, 'tinkerbell') }))
+
+  const overflowPx = Math.max(0, ...lines.map((line) => line.width - maxWidth))
+  const extraLines = Math.max(0, lines.length - tinkerBellChoice.lines)
+
+  return {
+    kind: 'choice',
+    status: overflowPx > 0 || extraLines > 0 ? 'too-long' : 'fits',
+    fontSize,
+    maxWidth,
+    maxLines: tinkerBellChoice.lines,
+    lines,
+    overflowPx,
+    extraLines,
+    characterWidth: characterWidthOf(fontSize, 'tinkerbell'),
+  }
+}
+
+// TinkerBell's windows are the same in every game, so a measured one is not needed.
+const tinkerBellFit = (context: string, text: string) =>
+  kindOf(context) === 'choice'
+    ? tinkerBellChoiceFit(text)
+    : messageFit(context, text, tinkerBellWindow, 'tinkerbell')
 
 export const fitOf = (
   engine: GameEngine,
@@ -313,7 +395,11 @@ export const fitOf = (
   measured?: MessageWindow,
 ): Fit | undefined => {
   if (engine === 'wolf-rpg') {
-    return wolfFit(context, text, measured)
+    return messageFit(context, text, measured, engine)
+  }
+
+  if (engine === 'tinkerbell') {
+    return tinkerBellFit(context, text)
   }
 
   const kind = kindOf(context)
@@ -341,7 +427,8 @@ export const fitOf = (
     lines,
     overflowPx,
     extraLines,
+    characterWidth: characterWidthOf(metrics.fontSize),
   }
 }
 
-export const characterBudget = (fit: Fit) => Math.floor(fit.maxWidth / (fit.fontSize * 0.52))
+export const characterBudget = (fit: Fit) => Math.floor(fit.maxWidth / fit.characterWidth)

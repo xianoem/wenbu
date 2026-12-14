@@ -8,6 +8,7 @@ export const GameEngine = Schema.Literals([
   'rpg-maker-vx',
   'rpg-maker-xp',
   'wolf-rpg',
+  'tinkerbell',
   'windows',
 ])
 
@@ -20,6 +21,7 @@ export const engineLabels: Record<GameEngine, string> = {
   'rpg-maker-vx': 'RPG Maker VX',
   'rpg-maker-xp': 'RPG Maker XP',
   'wolf-rpg': 'WOLF RPG Editor',
+  tinkerbell: 'Cyberworks TinkerBell',
   windows: 'Windows game',
 }
 
@@ -28,7 +30,7 @@ export const isReadableRpgMaker = (engine: GameEngine) =>
   engine === 'rpg-maker-mv' || engine === 'rpg-maker-mz' || engine === 'rpg-maker-vx-ace'
 
 export const isTranslatable = (engine: GameEngine) =>
-  isReadableRpgMaker(engine) || engine === 'wolf-rpg'
+  isReadableRpgMaker(engine) || engine === 'wolf-rpg' || engine === 'tinkerbell'
 
 export const TranslationState = Schema.Literals(['original', 'translated', 'partial'])
 

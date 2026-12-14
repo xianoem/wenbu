@@ -5,6 +5,7 @@ import { isDataArray, isDataObject, type RpgData } from '../rpgmaker/RpgData'
 import { dialogueSpeakers, type Speaker, speakerKeysOf } from '../rpgmaker/Speakers'
 import type { TextEntry, TranslationItem } from '../rpgmaker/TextEntries'
 import { isMapFile } from '../rpgmaker/TextLocations'
+import { isTinkerBellTextFile, tinkerBellSpeakers } from '../tinkerbell/TinkerBellText'
 import { isWolfTextFile, wolfDatabaseNames, wolfSpeakers } from '../wolf/WolfText'
 
 export interface GlossaryActor {
@@ -49,7 +50,8 @@ export const isMaterialFile = (file: string) => {
     name === 'Troops.json' ||
     Object.hasOwn(nameFiles, name) ||
     isMapFile(name) ||
-    isWolfTextFile(file)
+    isWolfTextFile(file) ||
+    isTinkerBellTextFile(file)
   )
 }
 
@@ -118,6 +120,7 @@ export const collectMaterial = () => {
     for (const [pointer, speaker] of [
       ...dialogueSpeakers(file, data),
       ...wolfSpeakers(file, data),
+      ...tinkerBellSpeakers(file, data),
     ]) {
       speakers.set(`${file}::${pointer}`, speaker)
     }

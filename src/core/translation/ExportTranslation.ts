@@ -80,8 +80,10 @@ export const makeExportTranslation = (shared: TranslationShared) => {
 
       const files: Record<string, Uint8Array> = {}
 
+      const inZip = (file: string) => (dataFolder === '' ? file : `${dataFolder}/${file}`)
+
       for (const file of written) {
-        files[`${dataFolder}/${file}`] = yield* fs.readFile(path.join(dataPath, file))
+        files[inZip(file)] = yield* fs.readFile(path.join(dataPath, file))
       }
 
       if (readme) {
@@ -96,7 +98,10 @@ export const makeExportTranslation = (shared: TranslationShared) => {
 
       return {
         path: target,
-        lines: translatedCount(stored.filter((line) => written.includes(line.file))),
+        // Data beside the program is whole archives, which hold every line.
+        lines: translatedCount(
+          dataFolder === '' ? stored : stored.filter((line) => written.includes(line.file)),
+        ),
         files: written.length,
       }
     }).pipe(Effect.mapError((error) => asTranslationError(error)))

@@ -1,7 +1,7 @@
 import { Effect, FileSystem, Option, type Path } from 'effect'
 import { type Game, LibraryError, LibraryRpc } from '#contract/Library'
 import { createCgPack, imageFolders } from './CgPack'
-import { inspectFolder, isWolfFolder } from './GameFolder'
+import { inspectFolder, isTinkerBellFolder, isWolfFolder } from './GameFolder'
 import { GameLauncher } from './GameLauncher'
 import { listPrograms } from './GamePrograms'
 import { Games } from './Games'
@@ -42,6 +42,12 @@ export const LibraryRpcLive = LibraryRpc.toLayer(
 
       if (yield* isWolfFolder(game.folderPath).pipe(Effect.provideContext(services))) {
         yield* games.setEngine(game.id, 'wolf-rpg')
+
+        return
+      }
+
+      if (yield* isTinkerBellFolder(game.folderPath).pipe(Effect.provideContext(services))) {
+        yield* games.setEngine(game.id, 'tinkerbell')
       }
     })
 

@@ -6,6 +6,7 @@ import { GameCandidate, LibraryRpc } from '#contract/Library'
 import * as Database from '../platform/Database'
 import { DiskSpace } from '../platform/DiskSpace'
 import { GameData } from '../rpgmaker/GameData'
+import { makeTinkerBellGame } from '../tinkerbell/TestTinkerBellGame'
 import { Games } from './Games'
 import { LibraryRpcLive } from './Library'
 import { LocaleDetector } from './LocaleDetector'
@@ -107,6 +108,27 @@ describe('Library', () => {
       expect(candidate).toMatchObject({ engine: 'wolf-rpg', translation: 'original' })
       expect(candidate.text).toBeUndefined()
       expect(yield* fs.readDirectory(folder)).toHaveLength(3)
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  )
+
+  it.effect('recognises TinkerBell games by their script archive and reads their dialogue', () =>
+    Effect.gen(function* () {
+      const library = yield* client
+      const fs = yield* FileSystem.FileSystem
+      const folder = yield* makeTinkerBellGame
+      const candidate = yield* library.inspectFolder({ path: folder })
+
+      expect(candidate).toMatchObject({
+        engine: 'tinkerbell',
+        translation: 'original',
+        text: { language: 'Japanese' },
+      })
+
+      expect((yield* fs.readDirectory(folder)).toSorted()).toEqual([
+        'Arc01.dat',
+        'Arc04.dat',
+        'パートの奥さん.exe',
+      ])
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
   )
 

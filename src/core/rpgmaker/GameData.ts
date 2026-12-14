@@ -13,6 +13,7 @@ import { Hex } from 'effect/encoding'
 import type { TranslationSettings } from '#contract/GameTranslation'
 import type { GameEngine } from '#contract/Library'
 import { DiskSpace, folderSize } from '../platform/DiskSpace'
+import { makeTinkerBellData } from '../tinkerbell/TinkerBellData'
 import { makeWolfData } from '../wolf/WolfData'
 import { WolfTools } from '../wolf/WolfTools'
 import { type ApplySkipReason, applyTranslations } from './ApplyTranslations'
@@ -36,6 +37,7 @@ const dataFolders: Record<GameEngine, ReadonlyArray<string>> = {
   'rpg-maker-vx': ['Data'],
   'rpg-maker-xp': ['Data'],
   'wolf-rpg': [],
+  tinkerbell: [],
   windows: [],
 }
 
@@ -46,6 +48,7 @@ const codeFolders: Record<GameEngine, ReadonlyArray<ReadonlyArray<string>>> = {
   'rpg-maker-vx': [],
   'rpg-maker-xp': [],
   'wolf-rpg': [],
+  tinkerbell: [],
   windows: [],
 }
 
@@ -60,6 +63,7 @@ const assetFolders: Record<GameEngine, ReadonlyArray<ReadonlyArray<string>>> = {
   'rpg-maker-vx': [['Graphics'], ['Audio']],
   'rpg-maker-xp': [['Graphics'], ['Audio']],
   'wolf-rpg': [],
+  tinkerbell: [],
   windows: [],
 }
 
@@ -121,6 +125,7 @@ const make = Effect.gen(function* () {
   const disk = yield* DiskSpace
   const crypto = yield* Crypto.Crypto
   const wolf = yield* makeWolfData
+  const tinkerBell = yield* makeTinkerBellData
 
   const exists = (target: string) => fs.exists(target).pipe(Effect.orElseSucceed(() => false))
 
@@ -619,53 +624,75 @@ const make = Effect.gen(function* () {
     return { written, unchanged, skipped, skippedIds }
   })
 
-  const isWolf = (game: GameFiles) => game.engine === 'wolf-rpg'
+  const rpgMaker = {
+    spaceToTranslate,
+    dataPathOf,
+    locations,
+    originalLocations,
+    originalStamp,
+    protectedText,
+    hasOriginals,
+    saveOriginals,
+    restoreOriginals,
+    discardOriginals,
+    dataHashes,
+    originalHashes,
+    hasArchivedOriginals,
+    hasNewArchive,
+    writeTranslations,
+  }
+
+  /** WOLF and TinkerBell games keep their text in archives of their own; the rest are RPG Maker. */
+  const engineData = (game: GameFiles) => {
+    if (game.engine === 'wolf-rpg') {
+      return wolf
+    }
+
+    if (game.engine === 'tinkerbell') {
+      return tinkerBell
+    }
+
+    return rpgMaker
+  }
 
   return {
-    spaceToTranslate: (game: GameFiles) =>
-      isWolf(game) ? wolf.spaceToTranslate(game) : spaceToTranslate(game),
-    dataPathOf: (game: GameFiles) => (isWolf(game) ? wolf.dataPathOf(game) : dataPathOf(game)),
+    spaceToTranslate: (game: GameFiles) => engineData(game).spaceToTranslate(game),
+    dataPathOf: (game: GameFiles) => engineData(game).dataPathOf(game),
     dataFiles,
     readData,
     writeData,
-    locations: (game: GameFiles) => (isWolf(game) ? wolf.locations(game) : locations(game)),
-    originalLocations: (game: GameFiles) =>
-      isWolf(game) ? wolf.originalLocations(game) : originalLocations(game),
+    locations: (game: GameFiles) => engineData(game).locations(game),
+    originalLocations: (game: GameFiles) => engineData(game).originalLocations(game),
     forEachOriginal: <E, R>(
       game: GameFiles,
       accept: (file: string) => boolean,
       visit: (file: string, data: RpgData) => Effect.Effect<void, E, R>,
-    ) =>
-      isWolf(game)
-        ? wolf.forEachOriginal(game, accept, visit)
-        : forEachOriginal(game, accept, visit),
-    originalStamp: (game: GameFiles) =>
-      isWolf(game) ? wolf.originalStamp(game) : originalStamp(game),
-    protectedText: (game: GameFiles) =>
-      isWolf(game) ? wolf.protectedText(game) : protectedText(game),
-    hasOriginals: (game: GameFiles) =>
-      isWolf(game) ? wolf.hasOriginals(game) : hasOriginals(game),
-    saveOriginals: (game: GameFiles) =>
-      isWolf(game) ? wolf.saveOriginals(game) : saveOriginals(game),
-    restoreOriginals: (game: GameFiles) =>
-      isWolf(game) ? wolf.restoreOriginals(game) : restoreOriginals(game),
-    discardOriginals: (game: GameFiles) =>
-      isWolf(game) ? wolf.discardOriginals(game) : discardOriginals(game),
-    dataHashes: (game: GameFiles) => (isWolf(game) ? wolf.dataHashes(game) : dataHashes(game)),
-    originalHashes: (game: GameFiles) =>
-      isWolf(game) ? wolf.originalHashes(game) : originalHashes(game),
-    hasArchivedOriginals: (game: GameFiles) =>
-      isWolf(game) ? wolf.hasArchivedOriginals(game) : hasArchivedOriginals(game),
-    hasNewArchive: (game: GameFiles) =>
-      isWolf(game) ? wolf.hasNewArchive(game) : hasNewArchive(game),
+    ) => {
+      if (game.engine === 'wolf-rpg') {
+        return wolf.forEachOriginal(game, accept, visit)
+      }
+
+      if (game.engine === 'tinkerbell') {
+        return tinkerBell.forEachOriginal(game, accept, visit)
+      }
+
+      return forEachOriginal(game, accept, visit)
+    },
+    originalStamp: (game: GameFiles) => engineData(game).originalStamp(game),
+    protectedText: (game: GameFiles) => engineData(game).protectedText(game),
+    hasOriginals: (game: GameFiles) => engineData(game).hasOriginals(game),
+    saveOriginals: (game: GameFiles) => engineData(game).saveOriginals(game),
+    restoreOriginals: (game: GameFiles) => engineData(game).restoreOriginals(game),
+    discardOriginals: (game: GameFiles) => engineData(game).discardOriginals(game),
+    dataHashes: (game: GameFiles) => engineData(game).dataHashes(game),
+    originalHashes: (game: GameFiles) => engineData(game).originalHashes(game),
+    hasArchivedOriginals: (game: GameFiles) => engineData(game).hasArchivedOriginals(game),
+    hasNewArchive: (game: GameFiles) => engineData(game).hasNewArchive(game),
     writeTranslations: (
       game: GameFiles,
       entries: ReadonlyArray<TextEntry>,
       settings: TranslationSettings,
-    ) =>
-      isWolf(game)
-        ? wolf.writeTranslations(game, entries, settings)
-        : writeTranslations(game, entries, settings),
+    ) => engineData(game).writeTranslations(game, entries, settings),
   }
 })
 

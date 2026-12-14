@@ -1,5 +1,14 @@
 import { describe, expect, it } from '@effect/vitest'
-import { fitOf, kindOf, measure, messageWindowOf, visibleText } from './TextFit'
+import {
+  characterBudget,
+  fitOf,
+  kindOf,
+  measure,
+  messageWindowOf,
+  tinkerBellWindow,
+  visibleText,
+  wrapMessage,
+} from './TextFit'
 
 describe('kindOf', () => {
   it('reads the window a line appears in from where it is', () => {
@@ -116,5 +125,71 @@ describe('WOLF RPG messages', () => {
 
     expect(messageWindowOf(messages, 'wolf-rpg')).toEqual({ width: 18, lines: 3 })
     expect(messageWindowOf(messages.slice(0, 10), 'wolf-rpg')).toBeUndefined()
+  })
+})
+
+describe('TinkerBell messages', () => {
+  const place = 'scripts/0002 -> message[3] -> Show Text'
+
+  it('draws ASCII in 25 px cells and every other character 36 px wide', () => {
+    expect(measure('il', 36, 'tinkerbell')).toBe(measure('MW', 36, 'tinkerbell'))
+    expect(measure('a', 36, 'tinkerbell')).toBe(25)
+    expect(measure('あ', 36, 'tinkerbell')).toBe(36)
+    expect(measure('—…“’é', 36, 'tinkerbell')).toBe(5 * 36)
+  })
+
+  it('wraps at words before a row fills, since the game breaks a full row by itself', () => {
+    const lines = wrapMessage(
+      'with the household finances and to pay for school',
+      tinkerBellWindow,
+      false,
+      'tinkerbell',
+    )
+
+    expect(lines).toEqual(['with the household finances and to pay', 'for school'])
+  })
+
+  it('counts dashes as full-width when it wraps', () => {
+    const lines = wrapMessage(
+      'The quick brown fox jumps over the lazy—— dog',
+      tinkerBellWindow,
+      false,
+      'tinkerbell',
+    )
+
+    expect(lines).toEqual(['The quick brown fox jumps over the', 'lazy—— dog'])
+  })
+
+  it('fits a message in its fixed window without a measured one', () => {
+    const fit = fitOf('tinkerbell', place, 'Hello there.')
+
+    expect(fit).toMatchObject({ kind: 'message', status: 'fits', maxLines: 4 })
+    expect(fit === undefined ? 0 : characterBudget(fit)).toBe(41)
+  })
+
+  it('counts the speaker’s name line against the window', () => {
+    const text = 'word '.repeat(32).trim()
+
+    expect(fitOf('tinkerbell', place, text)?.status).toBe('fits')
+
+    expect(fitOf('tinkerbell', `${place}, said by 弥生`, text)).toMatchObject({
+      status: 'too-long',
+      maxLines: 3,
+      extraLines: 1,
+    })
+  })
+
+  it('keeps a choice on one line and flags one too wide for the screen', () => {
+    const place = 'scripts/0001 -> Show Choices[0]'
+
+    expect(fitOf('tinkerbell', place, 'Send a message')).toMatchObject({
+      kind: 'choice',
+      status: 'fits',
+      maxLines: 1,
+    })
+
+    expect(fitOf('tinkerbell', place, 'Send her a message right now, then wait')?.status).toBe(
+      'too-long',
+    )
   })
 })
