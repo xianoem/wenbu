@@ -397,6 +397,11 @@ export const ExportResult = Schema.Struct({
 
 export type ExportResult = typeof ExportResult.Type
 
+/** How many lines a "Shorten all" changed, and how many are still too long for their window. */
+export const ShortenResult = Schema.Struct({ shortened: Schema.Int, tooLong: Schema.Int })
+
+export type ShortenResult = typeof ShortenResult.Type
+
 export class TranslationError extends Schema.TaggedError<TranslationError>()('TranslationError', {
   reason: Schema.Literals(['invalid', 'not-found', 'conflict', 'failed']),
   message: Schema.String,
@@ -455,6 +460,11 @@ export class GameTranslationRpc extends RpcGroup.make(
   Rpc.make('shortenTranslationLine', {
     payload: ByLine,
     success: TranslationLine,
+    error: TranslationError,
+  }),
+  Rpc.make('shortenTooLongLines', {
+    payload: ByGame,
+    success: ShortenResult,
     error: TranslationError,
   }),
   Rpc.make('applyTranslationEdits', {

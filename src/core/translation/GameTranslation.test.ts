@@ -1448,6 +1448,45 @@ describe('GameTranslation', () => {
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
   )
 
+  it.live('shortens every unlocked line that is too long in batches', () =>
+    Effect.gen(function* () {
+      const { translation, game, folder, finished } = yield* setup([])
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+
+      yield* fs.writeFileString(
+        path.join(folder, 'www', 'data', 'Map001.json'),
+        yield* encodeJson(messagesMap(['あ'.repeat(30), 'い'.repeat(30), 'う'.repeat(30), 'はい'])),
+      )
+
+      yield* translation.startTranslation({ gameId: game.id })
+      yield* finished
+
+      const list = translation.listTranslationLines({
+        gameId: game.id,
+        filter: 'too-long',
+        query: '',
+        limit: 10,
+      })
+
+      const locked = (yield* list).lines.find((line) => line.sourceText === 'う'.repeat(30))
+
+      yield* translation.setTranslationLineLocked({
+        gameId: game.id,
+        entryId: locked?.entryId ?? '',
+        locked: true,
+      })
+
+      const sentBefore = requestsOf(game.id).length
+      const result = yield* translation.shortenTooLongLines({ gameId: game.id })
+      const after = yield* list
+
+      expect(result).toEqual({ shortened: 2, tooLong: 1 })
+      expect(requestsOf(game.id).length - sentBefore).toBe(1)
+      expect(after.lines.map((line) => line.sourceText)).toEqual(['う'.repeat(30)])
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  )
+
   it.live('counts lines that stay the same and never sends lines of control codes only', () =>
     Effect.gen(function* () {
       const { translation, game, folder, finished } = yield* setup([])

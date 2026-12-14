@@ -2,6 +2,7 @@ import { useAtomSet, useAtomValue } from '@effect/atom-react'
 import {
   ArrowCounterClockwiseIcon,
   ArrowLeftIcon,
+  ArrowsInLineHorizontalIcon,
   ArrowsClockwiseIcon,
   ExportIcon,
   LockSimpleIcon,
@@ -36,6 +37,7 @@ import {
   retranslateLineAtom,
   saveTranslationLineAtom,
   setTranslationLineLockedAtom,
+  shortenTooLongLinesAtom,
   shortenTranslationLineAtom,
   stateOf,
   translationLineAtom,
@@ -392,6 +394,54 @@ function LineEditor({
   )
 }
 
+const linesLabel = (count: number) =>
+  `${count.toLocaleString('en-US')} ${count === 1 ? 'line' : 'lines'}`
+
+const shortenedLabel = (shortened: number, tooLong: number) =>
+  tooLong === 0
+    ? `Shortened ${linesLabel(shortened)}`
+    : `Shortened ${linesLabel(shortened)} · ${linesLabel(tooLong)} still too long`
+
+function ShortenAll({ game, count }: { readonly game: Game; readonly count: number }) {
+  const shortenAll = useAtomSet(shortenTooLongLinesAtom, { mode: 'promiseExit' })
+  const [busy, setBusy] = useState(false)
+  const [outcome, setOutcome] = useState<{ readonly text: string; readonly failed: boolean }>()
+
+  const run = async () => {
+    setBusy(true)
+    setOutcome(undefined)
+
+    const exit = await shortenAll({ payload: { gameId: game.id }, reactivityKeys: lineKeys })
+
+    setOutcome(
+      Exit.isSuccess(exit)
+        ? { text: shortenedLabel(exit.value.shortened, exit.value.tooLong), failed: false }
+        : { text: formErrorOf(exit)?.message ?? 'The lines could not be shortened.', failed: true },
+    )
+
+    setBusy(false)
+  }
+
+  return (
+    <>
+      {outcome === undefined ? null : (
+        <span className={cn('text-xs text-muted-foreground', outcome.failed && 'text-destructive')}>
+          {outcome.text}
+        </span>
+      )}
+      <Button
+        variant="secondary"
+        className="h-8 rounded-full px-3.5 text-[13px]"
+        disabled={busy || count === 0}
+        onClick={() => void run()}
+      >
+        <ArrowsInLineHorizontalIcon />
+        {busy ? `Shortening ${linesLabel(count)}…` : 'Shorten all'}
+      </Button>
+    </>
+  )
+}
+
 function ApplyBar({ game, unapplied }: { readonly game: Game; readonly unapplied: number }) {
   const apply = useAtomSet(applyTranslationEditsAtom, { mode: 'promiseExit' })
   const [busy, setBusy] = useState(false)
@@ -529,6 +579,9 @@ export function TranslationReviewPage({ game }: { readonly game: Game }) {
           </Button>
         ))}
         <span className="flex-1" />
+        {filter === 'too-long' && counts !== undefined ? (
+          <ShortenAll game={game} count={counts.tooLong} />
+        ) : null}
         <InputGroup className="h-8 w-60 rounded-full">
           <InputGroupAddon>
             <MagnifyingGlassIcon />

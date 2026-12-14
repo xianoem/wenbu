@@ -43,6 +43,8 @@ export const retranslateLineAtom = Core.mutation('retranslateLine')
 
 export const shortenTranslationLineAtom = Core.mutation('shortenTranslationLine')
 
+export const shortenTooLongLinesAtom = Core.mutation('shortenTooLongLines')
+
 export const applyTranslationEditsAtom = Core.mutation('applyTranslationEdits')
 
 export const restoreTranslatedFilesAtom = Core.mutation('restoreTranslatedFiles')

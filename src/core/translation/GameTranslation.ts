@@ -30,6 +30,7 @@ export const GameTranslationLive = GameTranslationRpc.toLayer(
         review.setLineLocked(gameId, entryId, locked),
       retranslateLine: ({ gameId, entryId }) => review.retranslateLine(gameId, entryId),
       shortenTranslationLine: ({ gameId, entryId }) => review.shortenLine(gameId, entryId),
+      shortenTooLongLines: ({ gameId }) => review.shortenTooLongLines(gameId),
       applyTranslationEdits: ({ gameId }) => shared.applyEdits(gameId, false),
       restoreTranslatedFiles: ({ gameId }) => shared.applyEdits(gameId, true),
       getGameUpdate: ({ gameId }) => updates.getGameUpdate(gameId),

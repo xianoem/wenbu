@@ -1,4 +1,4 @@
-import { Effect } from 'effect'
+import { Array as Arr, Effect, Exit } from 'effect'
 import {
   type LineFilter,
   TranslationError,
@@ -14,6 +14,9 @@ import type { GameGlossaryFlow } from './GameGlossaryFlow'
 import { encodeJson, failed, readableError, type TranslationShared } from './TranslationShared'
 
 const everyLine = 1_000_000_000
+
+/** Lines sent to the model in one request to shorten them. */
+const shortenBatchSize = 20
 
 const isTooLong = (game: Game, line: TranslationLine) =>
   line.translatedText !== undefined &&
@@ -94,6 +97,28 @@ export const makeLineReview = (shared: TranslationShared, glossary: GameGlossary
     return { lines: matching.slice(0, request.limit), total: matching.length, counts }
   })
 
+  const ask = Effect.fnUntraced(function* (
+    gameId: string,
+    settings: TranslationSettings,
+    prompt: string,
+    batch: ReadonlyArray<TranslationItem>,
+  ) {
+    const completion = yield* llm
+      .complete({
+        presetId: settings.presetId,
+        feature: 'line-review',
+        gameId,
+        system: systemPrompt,
+        prompt,
+        timeout: `${settings.timeoutSeconds} seconds`,
+      })
+      .pipe(Effect.mapError((error) => failed(readableError(error.message))))
+
+    return yield* parseReply(completion.text, batch, settings).pipe(
+      Effect.mapError(() => failed('The reply was not the JSON Wenbu asked for.')),
+    )
+  })
+
   const askForLine = Effect.fnUntraced(function* (
     gameId: string,
     item: TranslationItem,
@@ -104,20 +129,7 @@ export const makeLineReview = (shared: TranslationShared, glossary: GameGlossary
 
     yield* describePreset(settings)
 
-    const completion = yield* llm
-      .complete({
-        presetId: settings.presetId,
-        feature: 'line-review',
-        gameId,
-        system: systemPrompt,
-        prompt: yield* prompt(settings),
-        timeout: `${settings.timeoutSeconds} seconds`,
-      })
-      .pipe(Effect.mapError((error) => failed(readableError(error.message))))
-
-    const found = yield* parseReply(completion.text, [item], settings).pipe(
-      Effect.mapError(() => failed('The reply was not the JSON Wenbu asked for.')),
-    )
+    const found = yield* ask(gameId, settings, yield* prompt(settings), [item])
 
     const text = found.get(item.id)
 
@@ -157,6 +169,78 @@ export const makeLineReview = (shared: TranslationShared, glossary: GameGlossary
       (settings) => shortenPrompt(settings.targetLanguage, fit, [item]),
       'The model gave no shorter translation. Try again.',
     )
+  })
+
+  const tooLongLines = Effect.fnUntraced(function* (game: Game) {
+    return (yield* lines.lines(game.id)).filter((line) => isTooLong(game, line))
+  })
+
+  const shortenBatch = Effect.fnUntraced(function* (
+    gameId: string,
+    settings: TranslationSettings,
+    fit: Fit | undefined,
+    batch: ReadonlyArray<TranslationItem>,
+  ) {
+    const prompt = yield* shortenPrompt(settings.targetLanguage, fit, batch)
+    const found = yield* ask(gameId, settings, prompt, batch)
+
+    for (const [entryId, text] of found) {
+      yield* lines.saveModelTranslation(gameId, entryId, text)
+    }
+
+    return found.size
+  })
+
+  /**
+   * Shortens every unlocked line too long for its window. Lines with the same limits share a
+   * request, and a batch the model fails on leaves its lines as they were.
+   */
+  const shortenTooLongLines = Effect.fn('GameTranslation.shortenTooLongLines')(function* (
+    gameId: string,
+  ) {
+    const game = yield* gameOf(gameId)
+    const settings = yield* getSettings
+
+    yield* describePreset(settings)
+
+    const waiting = (yield* tooLongLines(game))
+      .filter((line) => !line.locked)
+      .map((line) => {
+        const text = line.translatedText ?? ''
+
+        return {
+          fit: fitOf(game.engine, line.context, text, game.text?.window),
+          item: { id: line.entryId, src: text, context: line.context, entryIds: [line.entryId] },
+        }
+      })
+
+    const groups = Map.groupBy(waiting, (line) => shortenLimits(line.fit))
+
+    const batches = [...groups.values()].flatMap((group) =>
+      Arr.chunksOf(group, shortenBatchSize).map((chunk) => ({
+        fit: chunk[0]?.fit,
+        items: chunk.map((line) => line.item),
+      })),
+    )
+
+    const exits = yield* Effect.forEach(
+      batches,
+      (batch) => Effect.exit(shortenBatch(gameId, settings, batch.fit, batch.items)),
+      { concurrency: Math.max(1, settings.workers) },
+    )
+
+    const shortened = exits.reduce(
+      (total, exit) => total + (Exit.isSuccess(exit) ? exit.value : 0),
+      0,
+    )
+
+    const [firstFailure] = exits.flatMap((exit) => (Exit.isFailure(exit) ? [exit.cause] : []))
+
+    if (shortened === 0 && firstFailure !== undefined) {
+      return yield* Effect.failCause(firstFailure)
+    }
+
+    return { shortened, tooLong: (yield* tooLongLines(game)).length }
   })
 
   const getLine = Effect.fn('GameTranslation.getLine')(function* (gameId: string, entryId: string) {
@@ -223,5 +307,13 @@ export const makeLineReview = (shared: TranslationShared, glossary: GameGlossary
     )
   })
 
-  return { listLines, getLine, saveLine, setLineLocked, retranslateLine, shortenLine }
+  return {
+    listLines,
+    getLine,
+    saveLine,
+    setLineLocked,
+    retranslateLine,
+    shortenLine,
+    shortenTooLongLines,
+  }
 }
