@@ -1,7 +1,18 @@
 import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
 import * as NodeHttpClient from '@effect/platform-node/NodeHttpClient'
 import * as NodeServices from '@effect/platform-node/NodeServices'
-import { Config, Effect, Layer, Option, Path, Queue, Schema, Stream } from 'effect'
+import {
+  Cause,
+  Config,
+  Effect,
+  Layer,
+  Option,
+  Path,
+  Queue,
+  References,
+  Schema,
+  Stream,
+} from 'effect'
 import { KeyValueStore } from 'effect/persistence'
 import { FetchHttpClient } from 'effect/http'
 import { RpcServer } from 'effect/rpc'
@@ -599,4 +610,13 @@ const CoreLive = RpcServer.layer(WenbuRpc).pipe(
   Layer.provide(PlatformLive),
 )
 
-NodeRuntime.runMain(Layer.launch(CoreLive))
+// Main keeps only stderr for the crash report, and Effect's own report goes to stdout.
+NodeRuntime.runMain(
+  Layer.launch(CoreLive).pipe(
+    Effect.tapCause((cause) =>
+      Cause.hasInterruptsOnly(cause) ? Effect.void : Effect.logFatal('Core failed', cause),
+    ),
+    Effect.provideService(References.LogToStderr, true),
+  ),
+  { disableErrorReporting: true },
+)
