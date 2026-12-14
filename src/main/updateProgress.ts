@@ -27,3 +27,7 @@ export const afterUpdaterEvent = (current: UpdateStatus, event: UpdaterEvent): U
 
   return UpdateStatus.make({ state: 'idle' })
 }
+
+/** Quitting with app.exit skips the updater's install-on-quit, so a ready update must be installed instead. */
+export const restartPlan = (status: UpdateStatus | undefined): 'install' | 'relaunch' =>
+  status?.state === 'ready' ? 'install' : 'relaunch'

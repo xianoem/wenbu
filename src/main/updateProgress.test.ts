@@ -1,6 +1,6 @@
 import { describe, expect, it } from '@effect/vitest'
 import { UpdateStatus } from '#contract/Updates'
-import { afterUpdaterEvent } from './updateProgress'
+import { afterUpdaterEvent, restartPlan } from './updateProgress'
 
 const idle = UpdateStatus.make({ state: 'idle' })
 
@@ -33,5 +33,21 @@ describe('afterUpdaterEvent', () => {
     expect(afterUpdaterEvent(ready, { type: 'downloaded', version: '0.3.1' })).toEqual(
       UpdateStatus.make({ state: 'ready', version: '0.3.1' }),
     )
+  })
+})
+
+describe('restartPlan', () => {
+  it('installs a downloaded update instead of reopening the old version', () => {
+    expect(restartPlan(UpdateStatus.make({ state: 'ready', version: '0.10.0' }))).toBe('install')
+  })
+
+  it('relaunches when no update is ready', () => {
+    expect(restartPlan(idle)).toBe('relaunch')
+
+    expect(restartPlan(UpdateStatus.make({ state: 'downloading', version: '0.10.0' }))).toBe(
+      'relaunch',
+    )
+
+    expect(restartPlan(undefined)).toBe('relaunch')
   })
 })

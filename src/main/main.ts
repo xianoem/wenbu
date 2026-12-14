@@ -90,6 +90,7 @@ import { keptLaunches, launchId, mainLog, outputTail, pruneLaunches } from './ma
 import { thumbnailCache } from './thumbnailCache'
 import { type TrayIconState, trayIconState, trayMenu, trayTooltip } from './trayMenu'
 import { trayPanel } from './trayPanel'
+import { restartPlan } from './updateProgress'
 
 const preloadPath = join(import.meta.dirname, '../preload/preload.cjs')
 const rendererUrl = process.env['ELECTRON_RENDERER_URL']
@@ -108,6 +109,7 @@ mkdirSync(logsRoot, { recursive: true })
 pruneLaunches(logsRoot, keptLaunches - 1)
 
 let supervisor: CoreSupervisor | undefined
+let updates: ReturnType<typeof appUpdater> | undefined
 let mainWindow: BrowserWindow | undefined
 let coreReady = false
 let quitting = false
@@ -979,6 +981,12 @@ ipcMain.on(bridgeChannels.openExternal, (_event, url) => {
 })
 
 ipcMain.on(bridgeChannels.relaunch, () => {
+  if (restartPlan(updates?.status()) === 'install') {
+    updates?.install()
+
+    return
+  }
+
   log.info('Restarting Wenbu')
   app.relaunch()
   app.exit(0)
@@ -1283,6 +1291,8 @@ const start = Effect.gen(function* () {
   startNovelPages(core)
 
   const updater = startUpdates(core)
+
+  updates = updater
 
   startTray(core, updater.checkNow)
 
