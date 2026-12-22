@@ -527,6 +527,48 @@ describe('Downloads', () => {
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   )
 
+  for (const saveDetails of [true, false]) {
+    it.live(
+      `keeps chapters apart whose names or ranges clash when details are ${saveDetails ? 'saved' : 'not saved'}`,
+      () =>
+        Effect.gen(function* () {
+          const { client, folder, path, fs, settle } = yield* setup({
+            route: nhentai,
+            settings: { saveDetails },
+          })
+
+          const url = 'https://nhentai.net/g/123/'
+          const gallery = path.join(folder, 'Summer Festival')
+
+          const pagesIn = (name: string) =>
+            Effect.map(fs.readDirectory(path.join(gallery, name)), (names) =>
+              names.filter((file) => file !== 'info.json').toSorted(),
+            )
+
+          yield* settle(
+            yield* client.startDownload({
+              url,
+              chapters: [
+                { from: 1, to: 1, name: 'What' },
+                { from: 2, to: 2, name: 'What?' },
+              ],
+            }),
+          )
+
+          assert.deepStrictEqual(yield* pagesIn('What'), ['001.jpg'])
+          assert.deepStrictEqual(yield* pagesIn('What (2–2)'), ['001.png'])
+
+          const corrected = yield* settle(
+            yield* client.startDownload({ url, chapters: [{ from: 2, to: 3, name: 'What' }] }),
+          )
+
+          assert.deepStrictEqual(corrected.pages, { total: 2, done: 2 })
+          assert.deepStrictEqual(yield* pagesIn('What (2–3)'), ['001.png', '002.jpg'])
+          assert.deepStrictEqual(yield* pagesIn('What'), ['001.jpg'])
+        }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+    )
+  }
+
   it.live('refuses chapters that overlap or run past the last page', () =>
     Effect.gen(function* () {
       const { client, settle } = yield* setup({ route: nhentai })

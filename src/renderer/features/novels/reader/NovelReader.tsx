@@ -103,10 +103,27 @@ function ChapterList({
   )
 }
 
-function Notice({ view, onPaste }: { readonly view: ChapterView; readonly onPaste: () => void }) {
+function Notice({
+  view,
+  onPaste,
+  onRetry,
+}: {
+  readonly view: ChapterView
+  readonly onPaste: () => void
+  readonly onRetry: () => void
+}) {
   const retranslate = useAtomSet(retranslateChapterAtom, { mode: 'promiseExit' })
   const setScreen = useAtomSet(screenAtom)
   const setSettingsPage = useAtomSet(settingsPageAtom)
+
+  const tryAgain = async () => {
+    await retranslate({
+      payload: { novelId: view.novelId, number: view.number },
+      reactivityKeys: novelsKeys,
+    })
+
+    onRetry()
+  }
 
   if (!view.hasText) {
     return (
@@ -149,12 +166,7 @@ function Notice({ view, onPaste }: { readonly view: ChapterView; readonly onPast
         <Button
           variant="secondary"
           className="h-7 gap-1.5 rounded-full px-3 text-xs"
-          onClick={() =>
-            void retranslate({
-              payload: { novelId: view.novelId, number: view.number },
-              reactivityKeys: novelsKeys,
-            })
-          }
+          onClick={() => void tryAgain()}
         >
           <ArrowClockwiseIcon />
           Try again
@@ -171,11 +183,13 @@ function Chapter({
   display,
   onTermAdded,
   onPaste,
+  onRetry,
 }: {
   readonly view: ChapterView
   readonly display: ReaderDisplay
   readonly onTermAdded: () => void
   readonly onPaste: () => void
+  readonly onRetry: () => void
 }) {
   const article = useRef<HTMLElement>(null)
   const [selected, setSelected] = useState<SelectedText | undefined>(undefined)
@@ -224,7 +238,7 @@ function Chapter({
           {view.title}
         </div>
       )}
-      <Notice view={view} onPaste={onPaste} />
+      <Notice view={view} onPaste={onPaste} onRetry={onRetry} />
       {view.paragraphs.map((paragraph, index) => {
         const showTranslation = display.translation && paragraph.translated !== null
         const showOriginal = display.original || paragraph.translated === null
@@ -481,6 +495,7 @@ export function NovelReader({ opening }: { readonly opening: NovelReaderOpening 
             display={display}
             onTermAdded={() => setVersion(version + 1)}
             onPaste={() => setPasting(true)}
+            onRetry={() => setVersion((current) => current + 1)}
           />
         )}
       </ScrollArea>

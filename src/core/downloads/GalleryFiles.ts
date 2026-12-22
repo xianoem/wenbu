@@ -140,6 +140,26 @@ export const belongsToOther = Effect.fnUntraced(function* (
   )
 })
 
+const DetailsChapter = Schema.fromJsonString(
+  Schema.Struct({ chapterOf: GalleryDetails.fields.chapterOf }),
+)
+
+export const sameRange = (
+  left: Pick<Chapter, 'from' | 'to'>,
+  right: Pick<Chapter, 'from' | 'to'>,
+) => left.from === right.from && left.to === right.to
+
+/** Whether a chapter folder was made for other pages of the gallery than this chapter's. */
+export const holdsOtherPages = Effect.fnUntraced(function* (file: string, chapter: Chapter) {
+  const fs = yield* FileSystem.FileSystem
+
+  return yield* fs.readFileString(file).pipe(
+    Effect.flatMap((text) => Schema.decodeEffect(DetailsChapter)(text)),
+    Effect.map(({ chapterOf }) => chapterOf !== undefined && !sameRange(chapterOf, chapter)),
+    Effect.orElseSucceed(() => false),
+  )
+})
+
 export const encodeDetails = Schema.encodeEffect(Schema.fromJsonString(GalleryDetails))
 
 export const galleryDetails = (

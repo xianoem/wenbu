@@ -54,11 +54,13 @@ import {
   galleryDetails,
   belongsToOther,
   galleryFolder,
+  holdsOtherPages,
   separateFolder,
   detailsFile,
   encodeDetails,
   pageStem,
   safeName,
+  sameRange,
   savedPages,
   titleFor,
 } from './GalleryFiles'
@@ -244,27 +246,18 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
     const chapterFolder = (folder: string, chapter: Chapter) =>
       path.join(folder, safeName(chapterName(chapter)))
 
-    const readFolder = (job: DownloadJob) => {
-      const first = job.chapters?.[0]
-
-      if (job.folder === undefined || first === undefined) {
-        return job.folder
-      }
-
-      return chapterFolder(job.folder, first)
-    }
-
     const partsOf = (
       folder: string,
       gallery: Gallery,
       chapters: ReadonlyArray<Chapter> | undefined,
+      folders: ReadonlyArray<string>,
     ): ReadonlyArray<Part> => {
       if (chapters === undefined) {
         return [{ folder, first: 1, pages: gallery.pages, chapter: undefined }]
       }
 
-      return chapters.map((chapter) => ({
-        folder: chapterFolder(folder, chapter),
+      return chapters.map((chapter, index) => ({
+        folder: folders[index] ?? chapterFolder(folder, chapter),
         first: chapter.from,
         pages: gallery.pages.filter(
           (page) => page.number >= chapter.from && page.number <= chapter.to,
@@ -410,6 +403,42 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
 
     const jobs = yield* SubscriptionRef.make<ReadonlyArray<DownloadJob>>(restored)
 
+    /** One folder per chapter. A name already used for other pages gets this chapter's pages added. */
+    const chapterFolders = Effect.fnUntraced(function* (job: DownloadJob, folder: string) {
+      const earlier = (yield* SubscriptionRef.get(jobs))
+        .filter((other) => other.folder === folder && other.createdAt < job.createdAt)
+        .flatMap((other) => other.chapters ?? [])
+
+      const used = new Set<string>()
+      const folders: Array<string> = []
+
+      for (const chapter of job.chapters ?? []) {
+        const plain = chapterFolder(folder, chapter)
+        const key = plain.toLowerCase()
+
+        const taken =
+          used.has(key) ||
+          earlier.some(
+            (other) =>
+              chapterFolder(folder, other).toLowerCase() === key && !sameRange(other, chapter),
+          ) ||
+          (yield* holdsOtherPages(path.join(plain, detailsFile), chapter))
+
+        used.add(key)
+        folders.push(taken ? `${plain} (${chapter.from}–${chapter.to})` : plain)
+      }
+
+      return folders
+    }, Effect.provideContext(services))
+
+    const readFolder = Effect.fnUntraced(function* (job: DownloadJob) {
+      if (job.folder === undefined || job.chapters === undefined) {
+        return job.folder
+      }
+
+      return (yield* chapterFolders(job, job.folder))[0] ?? job.folder
+    })
+
     const find = (id: string) =>
       Effect.map(SubscriptionRef.get(jobs), (all) =>
         Option.fromNullishOr(all.find((job) => job.id === id)),
@@ -512,7 +541,7 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
       const preferred = galleryFolder(path, settings, job.source, gallery)
 
       const described = yield* Effect.forEach(
-        [preferred, ...partsOf(preferred, gallery, job.chapters).map((part) => part.folder)],
+        [preferred, ...(job.chapters ?? []).map((chapter) => chapterFolder(preferred, chapter))],
         (folder) => belongsToOther(path.join(folder, detailsFile), job.source, gallery),
       )
 
@@ -566,7 +595,8 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
       }
 
       const folder = job.folder ?? (yield* claimFolder(job, settings, gallery))
-      const parts = partsOf(folder, gallery, job.chapters)
+      const folders = yield* chapterFolders(job, folder)
+      const parts = partsOf(folder, gallery, job.chapters, folders)
 
       yield* disk.ensure(folder, nextFileBytes)
 
@@ -797,7 +827,9 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
       const job = (yield* SubscriptionRef.get(jobs)).find((candidate) => candidate.id === id)
 
       if (status === 'finished' && job !== undefined) {
-        yield* background.notify(finishedNotice(job, readFolder(job), yield* translateButton(job)))
+        yield* background.notify(
+          finishedNotice(job, yield* readFolder(job), yield* translateButton(job)),
+        )
       }
 
       yield* (status === 'failed' ? Effect.logWarning : Effect.logInfo)('Download finished').pipe(
