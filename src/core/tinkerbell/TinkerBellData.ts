@@ -172,11 +172,15 @@ export const makeTinkerBellData = Effect.gen(function* () {
 
         yield* readArchive(game.folderPath)
 
-        yield* copyArchives(
-          game.folderPath,
-          originalOf(game),
-          'The original game files could not be saved.',
-        )
+        const original = originalOf(game)
+        const partial = `${original}.partial`
+        const message = 'The original game files could not be saved.'
+
+        yield* copyArchives(game.folderPath, partial, message)
+
+        yield* fs
+          .remove(original, { recursive: true, force: true })
+          .pipe(Effect.andThen(fs.rename(partial, original)), failWrite(original, message))
 
         return 'saved' as const
       }),
@@ -363,6 +367,8 @@ export const makeTinkerBellData = Effect.gen(function* () {
     dataHashes,
     originalHashes,
     hasArchivedOriginals: (_game: TinkerBellGame) => Effect.succeed(false),
+    patchFiles: (game: TinkerBellGame, written: ReadonlyArray<string>) =>
+      Effect.succeed(written.map((file) => path.join(game.folderPath, file))),
     hasNewArchive: (_game: TinkerBellGame) => Effect.succeed(false),
     writeTranslations,
   }

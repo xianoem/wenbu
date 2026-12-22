@@ -138,8 +138,6 @@ export const makeWolfData = Effect.gen(function* () {
       }
     }
 
-    yield* tools.unpack(yield* programOf(game))
-
     const known = yield* unpackedFolders(game)
     const all = [...new Set([...known, ...created])]
 
@@ -151,7 +149,9 @@ export const makeWolfData = Effect.gen(function* () {
       .writeFileString(unpackedListOf(game), yield* Effect.orDie(encodeJson(all)))
       .pipe(failWrite(unpackedListOf(game), 'The original game files could not be saved.'))
 
-    return created
+    yield* tools.unpack(yield* programOf(game))
+
+    return all
   })
 
   const removeUnpacked = Effect.fnUntraced(function* (game: WolfGame) {
@@ -188,7 +188,21 @@ export const makeWolfData = Effect.gen(function* () {
     }
 
     yield* copyTextFolders(dataFolderOf(game), originalOf(game))
-    yield* tools.dump(originalOf(game), originalOf(game))
+
+    const partial = path.join(originalOf(game), 'partial')
+
+    yield* fs
+      .remove(partial, { recursive: true, force: true })
+      .pipe(fail("The game's text could not be saved."))
+
+    yield* tools.dump(originalOf(game), partial)
+
+    yield* fs
+      .rename(path.join(partial, 'dump'), originalDumpOf(game))
+      .pipe(
+        Effect.andThen(fs.remove(partial, { recursive: true, force: true })),
+        fail("The game's text could not be saved."),
+      )
 
     if (packed && !keepUnpacked) {
       for (const folder of created) {
@@ -411,6 +425,39 @@ export const makeWolfData = Effect.gen(function* () {
     )
   })
 
+  /** WolfTL's text dumps are Wenbu's own; players need the game files patched with them. */
+  const patchFiles = Effect.fn('WolfData.patchFiles')(function* (
+    game: WolfGame,
+    _written: ReadonlyArray<string>,
+  ) {
+    const changed: Array<string> = []
+
+    for (const folder of textFolders) {
+      const names = yield* fs
+        .readDirectory(path.join(originalOf(game), folder), { recursive: true })
+        .pipe(Effect.orElseSucceed(() => []))
+
+      for (const name of names) {
+        const original = path.join(originalOf(game), folder, name)
+        const current = path.join(dataFolderOf(game), folder, name)
+        const info = yield* fs.stat(original).pipe(fail(`${name} could not be read.`))
+
+        if (info.type !== 'File') {
+          continue
+        }
+
+        const before = yield* fs.readFile(original).pipe(fail(`${name} could not be read.`))
+        const after = yield* fs.readFile(current).pipe(fail(`${name} could not be read.`))
+
+        if (!Buffer.from(before).equals(after)) {
+          changed.push(current)
+        }
+      }
+    }
+
+    return changed
+  })
+
   const hashOf = (bytes: Uint8Array) =>
     crypto.digest('SHA-256', bytes).pipe(
       Effect.map((digest) => Hex.encode(digest)),
@@ -551,6 +598,7 @@ export const makeWolfData = Effect.gen(function* () {
     originalHashes,
     hasArchivedOriginals,
     hasNewArchive,
+    patchFiles,
     writeTranslations,
   }
 })

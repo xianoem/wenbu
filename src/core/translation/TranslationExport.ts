@@ -69,8 +69,18 @@ export const mtoolOf = (lines: ReadonlyArray<TranslationLine>) => {
 export const translatedCount = (lines: ReadonlyArray<TranslationLine>) => translated(lines).length
 
 // Some engines keep their data beside the game's program rather than in a folder of its own.
-const installSteps = (dataFolder: string) =>
-  dataFolder === ''
+const installSteps = (dataFolder: string, packed: boolean) => {
+  if (packed) {
+    return [
+      "1. Unpack the game's .wolf files with a tool such as UberWolf. The game ignores this patch",
+      '   while they are packed.',
+      '2. Move the .wolf files out of the game, and keep them as a backup.',
+      `3. Copy the ${dataFolder} folder from this zip into the game's folder, next to Game.exe.`,
+      '4. Let it replace the files with the same names.',
+    ]
+  }
+
+  return dataFolder === ''
     ? [
         "1. Back up the game's files that have the same names as the files in this zip.",
         "2. Copy the files from this zip into the game's folder, next to its program.",
@@ -81,8 +91,15 @@ const installSteps = (dataFolder: string) =>
         `2. Copy the ${dataFolder.split('/')[0]} folder from this zip into the game's folder, next to Game.exe.`,
         '3. Let it replace the files with the same names.',
       ]
+}
 
-export const readmeOf = (game: ExportedGame, dataFolder: string, files: number, madeOn: string) =>
+export const readmeOf = (
+  game: ExportedGame,
+  dataFolder: string,
+  files: number,
+  madeOn: string,
+  packed = false,
+) =>
   [
     `${game.title} — ${game.targetLanguage} translation`,
     '',
@@ -90,7 +107,7 @@ export const readmeOf = (game: ExportedGame, dataFolder: string, files: number, 
     `Made on ${madeOn}. ${files} data ${files === 1 ? 'file' : 'files'}.`,
     '',
     'How to install',
-    ...installSteps(dataFolder),
+    ...installSteps(dataFolder, packed),
     '',
     'The patch only holds the files whose text was translated. It is made for this version of',
     'the game; after a game update, ask for a new patch.',

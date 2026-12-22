@@ -19,7 +19,7 @@ import { WolfTools } from '../wolf/WolfTools'
 import { type ApplySkipReason, applyTranslations } from './ApplyTranslations'
 import { GameDataError } from './GameDataError'
 import { assetNameOf, codeNamesOf, eventScriptsOf, type ProtectedText } from './ProtectedText'
-import { readArchive } from './Rgss3a'
+import { type ArchiveEntry, readArchive } from './Rgss3a'
 import type { RpgData } from './RpgData'
 import { decodeRubyMarshal, encodeRubyMarshal } from './RubyMarshal'
 import type { TextEntry } from './TextEntries'
@@ -74,6 +74,10 @@ const JsonText = Schema.fromJsonString(Schema.Unknown)
 const decodeJson = Schema.decodeUnknownEffect(JsonText)
 
 const encodeJson = Schema.encodeEffect(JsonText)
+
+const PathList = Schema.fromJsonString(Schema.Array(Schema.String))
+
+const sameBytes = (left: Uint8Array, right: Uint8Array) => Buffer.from(left).equals(right)
 
 const failWith = (message: string) => () => new GameDataError({ message })
 
@@ -134,6 +138,8 @@ const make = Effect.gen(function* () {
   const archiveOf = (game: GameFiles) => path.join(game.folderPath, 'Game.rgss3a')
 
   const archiveAsideOf = (game: GameFiles) => `${archiveOf(game)}.wenbu-backup`
+
+  const unpackedListOf = (game: GameFiles) => `${archiveOf(game)}.wenbu-unpacked`
 
   const originalDataOf = (game: GameFiles) => `${dataPathOf(game)}.wenbu-original`
 
@@ -410,13 +416,53 @@ const make = Effect.gen(function* () {
     return (yield* exists(originalDataOf(game))) || (yield* exists(archiveAsideOf(game)))
   })
 
+  /** The files Wenbu unpacked itself, or undefined for games unpacked before it kept a list. */
+  const unpackedFiles = Effect.fnUntraced(function* (game: GameFiles) {
+    const files = yield* fs.readFileString(unpackedListOf(game)).pipe(
+      Effect.flatMap((text) => Schema.decodeUnknownEffect(PathList)(text)),
+      Effect.option,
+    )
+
+    return Option.isSome(files) ? new Set(files.value) : undefined
+  })
+
+  const recordUnpacked = Effect.fnUntraced(function* (
+    game: GameFiles,
+    archive: ReadonlyArray<ArchiveEntry>,
+  ) {
+    const unpacked = new Set(yield* unpackedFiles(game))
+
+    for (const entry of archive) {
+      const segments = safeSegments(entry.path)
+
+      if (segments !== undefined && !(yield* exists(path.join(game.folderPath, ...segments)))) {
+        unpacked.add(entry.path)
+      }
+    }
+
+    const list = unpackedListOf(game)
+    const text = yield* Effect.orDie(Schema.encodeEffect(PathList)([...unpacked]))
+
+    yield* fs
+      .writeFileString(`${list}.new`, text)
+      .pipe(
+        Effect.andThen(fs.rename(`${list}.new`, list)),
+        failWrite(list, 'The original game files could not be saved.'),
+      )
+
+    return unpacked
+  })
+
   const saveOriginals = Effect.fn('GameData.saveOriginals')(function* (game: GameFiles) {
     yield* adoptLegacyBackup(game)
 
     const archive = yield* packedArchive(game)
 
     if (archive !== undefined) {
-      for (const entry of yield* readGameArchive(archive)) {
+      const entries = yield* readGameArchive(archive)
+      const unpacked = yield* recordUnpacked(game, entries)
+
+      for (const entry of entries) {
         const segments = safeSegments(entry.path)
 
         if (segments === undefined) {
@@ -425,7 +471,7 @@ const make = Effect.gen(function* () {
 
         const target = path.join(game.folderPath, ...segments)
 
-        if (yield* exists(target)) {
+        if (!unpacked.has(entry.path)) {
           if (isArchivedData(entry.path)) {
             yield* keepOverride(game, target)
           }
@@ -453,9 +499,15 @@ const make = Effect.gen(function* () {
       return 'kept' as const
     }
 
+    const partial = `${originalDataOf(game)}.partial`
+
     yield* fs
-      .copy(dataPathOf(game), originalDataOf(game))
-      .pipe(failWrite(game.folderPath, 'The original game files could not be saved.'))
+      .remove(partial, { recursive: true, force: true })
+      .pipe(
+        Effect.andThen(fs.copy(dataPathOf(game), partial)),
+        Effect.andThen(fs.rename(partial, originalDataOf(game))),
+        failWrite(game.folderPath, 'The original game files could not be saved.'),
+      )
 
     return 'saved' as const
   })
@@ -513,14 +565,45 @@ const make = Effect.gen(function* () {
   })
 
   const removeUnpacked = Effect.fnUntraced(function* (game: GameFiles, archivePath: string) {
+    const unpacked = yield* unpackedFiles(game)
+
+    const isUnpacked = Effect.fnUntraced(function* (entry: ArchiveEntry, target: string) {
+      if (unpacked !== undefined) {
+        return unpacked.has(entry.path)
+      }
+
+      if (isArchivedData(entry.path)) {
+        return true
+      }
+
+      const bytes = yield* fs.readFile(target).pipe(Effect.option)
+
+      return Option.isSome(bytes) && sameBytes(bytes.value, entry.read())
+    })
+
     for (const entry of yield* readGameArchive(archivePath)) {
       const segments = safeSegments(entry.path)
 
-      if (segments !== undefined) {
-        yield* fs
-          .remove(path.join(game.folderPath, ...segments), { force: true })
-          .pipe(fail(`${entry.path} could not be removed.`))
+      if (segments === undefined) {
+        continue
       }
+
+      const target = path.join(game.folderPath, ...segments)
+
+      if (yield* isUnpacked(entry, target)) {
+        yield* fs.remove(target, { force: true }).pipe(fail(`${entry.path} could not be removed.`))
+      }
+    }
+  })
+
+  /** Puts back a game whose unpacking stopped before its archive was moved aside. */
+  const undoUnpacking = Effect.fnUntraced(function* (game: GameFiles, archivePath: string) {
+    yield* removeUnpacked(game, archivePath)
+
+    for (const leftover of [originalDataOf(game), unpackedListOf(game)]) {
+      yield* fs
+        .remove(leftover, { recursive: true, force: true })
+        .pipe(fail('The unpacked game files could not be removed.'))
     }
   })
 
@@ -547,6 +630,18 @@ const make = Effect.gen(function* () {
           .copyFile(path.join(originalDataOf(game), name), target)
           .pipe(failWrite(target, `${name} could not be restored.`))
       }
+
+      yield* fs
+        .remove(unpackedListOf(game), { force: true })
+        .pipe(fail('The list of unpacked game files could not be removed.'))
+
+      return true
+    }
+
+    const packed = yield* packedArchive(game)
+
+    if (packed !== undefined && (yield* exists(unpackedListOf(game)))) {
+      yield* undoUnpacking(game, packed)
 
       return true
     }
@@ -640,6 +735,8 @@ const make = Effect.gen(function* () {
     originalHashes,
     hasArchivedOriginals,
     hasNewArchive,
+    patchFiles: (game: GameFiles, written: ReadonlyArray<string>) =>
+      Effect.succeed(written.map((file) => path.join(dataPathOf(game), file))),
     writeTranslations,
   }
 
@@ -690,6 +787,8 @@ const make = Effect.gen(function* () {
     originalHashes: (game: GameFiles) => engineData(game).originalHashes(game),
     hasArchivedOriginals: (game: GameFiles) => engineData(game).hasArchivedOriginals(game),
     hasNewArchive: (game: GameFiles) => engineData(game).hasNewArchive(game),
+    patchFiles: (game: GameFiles, written: ReadonlyArray<string>) =>
+      engineData(game).patchFiles(game, written),
     writeTranslations: (
       game: GameFiles,
       entries: ReadonlyArray<TextEntry>,

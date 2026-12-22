@@ -246,7 +246,7 @@ export class TranslationLines extends Context.Service<
             COUNT(*) AS "all",
             COALESCE(SUM(locked = 1 AND change = 'changed'), 0) AS review,
             COALESCE(SUM(translated_text IS NULL), 0) AS missing,
-            COALESCE(SUM(change IS NOT NULL AND translated_text IS NULL), 0) AS pending,
+            COALESCE(SUM(change IS NOT NULL AND translated_text IS NULL AND locked = 0), 0) AS pending,
             COALESCE(SUM(write_skipped IS NOT NULL), 0) AS skipped,
             COALESCE(SUM(origin <> 'model'), 0) AS edited,
             COALESCE(SUM(locked = 1), 0) AS locked,
@@ -393,7 +393,7 @@ export class TranslationLines extends Context.Service<
       const pending = (gameId: string, scope: LineScope) =>
         sql<{ readonly entry_id: string }>`
           SELECT entry_id FROM translation_lines
-          WHERE game_id = ${gameId} AND translated_text IS NULL
+          WHERE game_id = ${gameId} AND translated_text IS NULL AND locked = 0
             ${sql.unsafe(scope === 'changed' ? 'AND change IS NOT NULL' : '')}
           ORDER BY file, rowid
         `.pipe(

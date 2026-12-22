@@ -36,12 +36,30 @@ export interface DiffCounts {
   readonly removed: number
 }
 
+/** A locked translation of a line the game has since reworded, which nobody has looked at yet. */
+export const isOutdated = (
+  line: Pick<StoredSource, 'change' | 'translatedText' | 'previousText'>,
+): boolean =>
+  line.change === 'changed' &&
+  line.translatedText !== undefined &&
+  line.translatedText === line.previousText
+
+const outdatedMarks = (line: StoredSource) =>
+  isOutdated(line)
+    ? {
+        change: 'changed' as const,
+        ...(line.previousSource === undefined ? {} : { previousSource: line.previousSource }),
+        ...(line.previousText === undefined ? {} : { previousText: line.previousText }),
+      }
+    : {}
+
 const kept = (entry: TextEntry, line: StoredSource): DiffedLine => ({
   entry,
   ...(line.translatedText === undefined ? {} : { translatedText: line.translatedText }),
   origin: line.origin,
   locked: line.locked,
   applied: line.applied,
+  ...outdatedMarks(line),
   from: line,
 })
 
@@ -209,7 +227,11 @@ export const pendingOf = (
       .filter((line) => {
         const change = updated ? line.change : line.from?.change
 
-        return line.translatedText === undefined && (scope === 'missing' || change !== undefined)
+        return (
+          !line.locked &&
+          line.translatedText === undefined &&
+          (scope === 'missing' || change !== undefined)
+        )
       })
       .map((line) => line.entry.id),
   )

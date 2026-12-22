@@ -162,6 +162,10 @@ layer(TestLayer)('WOLF RPG game data', (it) => {
 
       expect(getAt(map, '/events/0/pages/0/list/0/wenbu')).toBeUndefined()
 
+      expect(yield* gameData.patchFiles(game, ['mps/Map001.json'])).toEqual([
+        path.join(game.folderPath, 'Data', 'MapData', 'Map001.mps'),
+      ])
+
       yield* gameData.restoreOriginals(game)
       yield* gameData.discardOriginals(game)
 

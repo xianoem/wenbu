@@ -65,7 +65,8 @@ export const makeExportTranslation = (shared: TranslationShared) => {
       const originals = yield* gameData.originalHashes(game)
       const current = yield* gameData.dataHashes(game)
       const dataPath = gameData.dataPathOf(game)
-      const dataFolder = path.relative(game.folderPath, dataPath).split(path.sep).join('/')
+      const relative = path.relative(game.folderPath, dataPath).split(path.sep).join('/')
+      const dataFolder = game.engine === 'wolf-rpg' ? 'Data' : relative
 
       const written = [...current]
         .filter(([file, hash]) => originals.get(file) !== hash)
@@ -80,17 +81,21 @@ export const makeExportTranslation = (shared: TranslationShared) => {
 
       const files: Record<string, Uint8Array> = {}
 
-      const inZip = (file: string) => (dataFolder === '' ? file : `${dataFolder}/${file}`)
+      const patched = yield* gameData.patchFiles(game, written)
 
-      for (const file of written) {
-        files[inZip(file)] = yield* fs.readFile(path.join(dataPath, file))
+      for (const file of patched) {
+        const inZip = path.relative(game.folderPath, file).split(path.sep).join('/')
+
+        files[inZip] = yield* fs.readFile(file)
       }
 
       if (readme) {
+        const packed = game.engine === 'wolf-rpg' && (yield* gameData.hasArchivedOriginals(game))
+
         const madeOn = DateTime.formatIsoDate(yield* DateTime.now)
 
         files['README.txt'] = new TextEncoder().encode(
-          readmeOf(exported, dataFolder, written.length, madeOn),
+          readmeOf(exported, dataFolder, patched.length, madeOn, packed),
         )
       }
 
@@ -102,7 +107,7 @@ export const makeExportTranslation = (shared: TranslationShared) => {
         lines: translatedCount(
           dataFolder === '' ? stored : stored.filter((line) => written.includes(line.file)),
         ),
-        files: written.length,
+        files: patched.length,
       }
     }).pipe(Effect.mapError((error) => asTranslationError(error)))
   })

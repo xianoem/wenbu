@@ -1,6 +1,6 @@
 import { describe, expect, it } from '@effect/vitest'
 import type { TextEntry } from '../rpgmaker/TextEntries'
-import { diffSources, type StoredSource } from './SourceDiff'
+import { diffSources, isOutdated, pendingOf, type StoredSource } from './SourceDiff'
 
 const entry = (index: number, src: string, file = 'Map001.json'): TextEntry => ({
   id: `${file}::/events/1/pages/0/list/${index}/parameters/0`,
@@ -186,5 +186,31 @@ describe('diffSources', () => {
       ['はい', undefined, 'Sure'],
       ['はい', undefined, 'Yes'],
     ])
+  })
+
+  it('keeps asking for a review of a locked line through later updates', () => {
+    const line = stored(entry(0, 'こんにちは！'), 'Hello', {
+      locked: true,
+      change: 'changed',
+      previousSource: 'こんにちは',
+      previousText: 'Hello',
+    })
+
+    const diff = diffSources([line], [entry(0, 'こんにちは！'), entry(1, '新しい行')])
+
+    expect(diff.lines[0]).toMatchObject({ change: 'changed', previousText: 'Hello' })
+    expect(isOutdated(line)).toBe(true)
+    expect(isOutdated({ ...line, translatedText: 'Hello!' })).toBe(false)
+  })
+
+  it('does not send a locked line that has no translation', () => {
+    const lines = [entry(0, 'おはよう'), entry(1, 'こんにちは')]
+
+    const diff = diffSources(
+      [stored(lines[0]!, undefined), stored(lines[1]!, undefined, { locked: true })],
+      lines,
+    )
+
+    expect([...pendingOf(diff, 'missing')]).toEqual([lines[0]!.id])
   })
 })

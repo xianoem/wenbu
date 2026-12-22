@@ -234,6 +234,95 @@ layer(TestLayer)('GameData', (it) => {
     }).pipe(Effect.scoped),
   )
 
+  it.effect('keeps loose files that were beside a packed VX Ace game', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const data = yield* GameData
+      const folderPath = yield* tempGame
+      const game = { folderPath, engine: 'rpg-maker-vx-ace' as const }
+      const archivePath = path.join(folderPath, 'Game.rgss3a')
+      const picture = path.join(folderPath, 'Graphics', 'Title.png')
+      const list = `${archivePath}.wenbu-unpacked`
+
+      yield* fs.writeFile(
+        archivePath,
+        archiveOf('Graphics\\Title.png', new TextEncoder().encode('packed')),
+      )
+
+      yield* fs.makeDirectory(path.dirname(picture), { recursive: true })
+      yield* fs.writeFileString(picture, 'modded')
+      yield* data.saveOriginals(game)
+      yield* data.restoreOriginals(game)
+
+      expect(yield* fs.readFileString(picture)).toBe('modded')
+      expect(yield* fs.exists(list)).toBe(false)
+
+      yield* data.saveOriginals(game)
+      yield* fs.remove(list)
+      yield* data.restoreOriginals(game)
+
+      expect(yield* fs.readFileString(picture)).toBe('modded')
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect('unpacks again the files an interrupted unpacking left half written', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const data = yield* GameData
+      const folderPath = yield* tempGame
+      const game = { folderPath, engine: 'rpg-maker-vx-ace' as const }
+      const archivePath = path.join(folderPath, 'Game.rgss3a')
+      const mapPath = path.join(folderPath, 'Data', 'Map001.rvdata2')
+      const vxMap = { __rubyClass: 'RPG::Map', display_name: '', events: map('やあ').events }
+      const packed = archiveOf('Data\\Map001.rvdata2', encodeRubyMarshal(vxMap))
+
+      yield* fs.writeFile(archivePath, packed)
+      yield* data.saveOriginals(game)
+      yield* fs.rename(`${archivePath}.wenbu-backup`, archivePath)
+      yield* fs.writeFileString(mapPath, 'half')
+      yield* data.saveOriginals(game)
+
+      expect((yield* data.originalLocations(game)).map((found) => found.value)).toEqual([
+        '',
+        'やあ',
+      ])
+
+      yield* fs.rename(`${archivePath}.wenbu-backup`, archivePath)
+      yield* data.restoreOriginals(game)
+
+      expect(yield* fs.exists(mapPath)).toBe(false)
+      expect(yield* fs.exists(archivePath)).toBe(true)
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect('saves the originals again when the first copy was cut short', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const data = yield* GameData
+      const folderPath = yield* tempGame
+      const game = { folderPath, engine: 'rpg-maker-mv' as const }
+      const mapPath = path.join(folderPath, 'www', 'data', 'Map001.json')
+      const partial = path.join(folderPath, 'www', 'data.wenbu-original.partial')
+
+      yield* fs.makeDirectory(path.dirname(mapPath), { recursive: true })
+      yield* data.writeData(mapPath, map('原文'))
+      yield* fs.makeDirectory(partial)
+      yield* fs.writeFileString(path.join(partial, 'Map001.json'), '{"half')
+
+      expect(yield* data.hasOriginals(game)).toBe(false)
+      expect(yield* data.saveOriginals(game)).toBe('saved')
+      expect(yield* fs.exists(partial)).toBe(false)
+
+      expect((yield* data.originalLocations(game)).map((found) => found.value)).toEqual([
+        '',
+        '原文',
+      ])
+    }).pipe(Effect.scoped),
+  )
+
   it.effect('notices a new Game.rgss3a beside the one set aside, without touching it', () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem

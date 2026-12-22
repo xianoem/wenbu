@@ -523,6 +523,42 @@ describe('GameTranslation', () => {
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
   )
 
+  it.live('neither reuses a locked translation of the old text nor sends locked lines', () =>
+    Effect.gen(function* () {
+      const { translation, game, folder, finished, mapText } = yield* setup([])
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const store = yield* TranslationLines
+      const mapPath = path.join(folder, 'www', 'data', 'Map001.json')
+
+      yield* fs.writeFileString(mapPath, yield* encodeJson(messagesMap(['こんにちは', 'never'])))
+      yield* translation.startTranslation({ gameId: game.id })
+      yield* finished
+
+      const before = yield* store.lines(game.id)
+
+      for (const line of before.filter((found) => found.file === 'Map001.json')) {
+        yield* store.setLocked(game.id, line.entryId, true)
+      }
+
+      yield* installByHand(folder, game.id, messagesMap(['こんにちは！', 'never', 'こんにちは！']))
+
+      const pending = yield* store.pending(game.id, 'missing')
+
+      yield* translation.startTranslation({ gameId: game.id, scope: 'changed' })
+
+      yield* firstRun(
+        translation.watchTranslation({ gameId: game.id }),
+        (run) =>
+          run.status !== 'running' && run.steps[0]?.summary === 'Using the saved original files',
+      )
+
+      expect(pending.size).toBe(1)
+      expect((yield* mapText).match(/"EN:こんにちは"/g)).toHaveLength(1)
+      expect((yield* mapText).match(/"EN:こんにちは！"/g)).toHaveLength(1)
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  )
+
   it.live('sends a repeated line once and puts its translation everywhere', () =>
     Effect.gen(function* () {
       const { translation, game, folder, finished, mapText } = yield* setup([])

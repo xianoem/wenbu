@@ -16,6 +16,7 @@ import { SqlSchema } from 'effect/sql'
 import { OpenGame } from '#contract/Background'
 import { NoticeOpen } from '#contract/CoreMessages'
 import {
+  type LineChange,
   type LineOrigin,
   type RunStatus,
   type SpendLimit,
@@ -54,7 +55,7 @@ import {
 import { batchTokens, costOf, estimateCost, type PromptOf } from './CostEstimate'
 import type { GameGlossaryFlow, PreparationUsage } from './GameGlossaryFlow'
 import { type FinishedLine, reuseFinished } from './ReuseTranslations'
-import { diffSources, pendingOf } from './SourceDiff'
+import { diffSources, isOutdated, pendingOf } from './SourceDiff'
 import { makeLedger, type Spend, type SpendLedger } from './SpendLimit'
 import { appliedTranslations } from './TranslationLines'
 import {
@@ -174,11 +175,13 @@ interface StoredTranslation {
   readonly origin: LineOrigin
   readonly locked: boolean
   readonly writeSkipped?: WriteSkip | undefined
+  readonly change?: LineChange | undefined
+  readonly previousText?: string | undefined
 }
 
 const finishedLines = (lines: ReadonlyArray<StoredTranslation>): ReadonlyArray<FinishedLine> =>
   lines.flatMap((line) =>
-    line.translatedText === undefined || line.writeSkipped !== undefined
+    line.translatedText === undefined || line.writeSkipped !== undefined || isOutdated(line)
       ? []
       : [
           {
@@ -1088,6 +1091,8 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
         origin: line.origin,
         locked: line.locked,
         writeSkipped: line.from?.writeSkipped,
+        change: line.change,
+        previousText: line.previousText,
       })),
     )
 
