@@ -34,6 +34,7 @@ private:
     void runPages(const Json& message);
     std::vector<std::string> translate(const std::string& run, int page, const std::vector<std::string>& texts);
     void answer(const Json& message);
+    void renewOps();
     void failPending(const std::string& reason);
     void startWarm(const Json& message);
 

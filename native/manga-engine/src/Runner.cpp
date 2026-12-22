@@ -193,6 +193,7 @@ RunResult Runner::run(const std::vector<RunPage>& pages, const RunSettings& sett
     std::atomic<size_t> next{0};
     std::atomic<int> done{0};
     std::atomic<int> failed{0};
+    std::atomic<bool> lost{false};
 
     const auto checkStop = [&] {
         if (stop) {
@@ -305,7 +306,7 @@ RunResult Runner::run(const std::vector<RunPage>& pages, const RunSettings& sett
     };
 
     const auto worker = [&] {
-        for (size_t index = next++; index < pages.size() && !stop; index = next++) {
+        for (size_t index = next++; index < pages.size() && !stop && !lost; index = next++) {
             try {
                 const int regions = process(index);
 
@@ -314,6 +315,10 @@ RunResult Runner::run(const std::vector<RunPage>& pages, const RunSettings& sett
             } catch (const std::exception& error) {
                 if (stop) {
                     return;
+                }
+
+                if (lostDevice(error)) {
+                    lost = true;
                 }
 
                 failed++;
@@ -334,7 +339,7 @@ RunResult Runner::run(const std::vector<RunPage>& pages, const RunSettings& sett
         thread.join();
     }
 
-    return {done, failed, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()};
+    return {done, failed, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(), lost};
 }
 
 }

@@ -122,11 +122,15 @@ void Service::editor(const Json& message) {
 
     // Nothing made on a reset device works again, so every session is made anew once no run uses them.
     if (reset && !activeRun_) {
-        std::unique_lock guard(opsLock_);
-
-        ops_.reset();
-        ops_ = std::make_unique<EngineOps>(config_);
+        renewOps();
     }
+}
+
+void Service::renewOps() {
+    std::unique_lock guard(opsLock_);
+
+    ops_.reset();
+    ops_ = std::make_unique<EngineOps>(config_);
 }
 
 void Service::startRun(const Json& message) {
@@ -150,6 +154,7 @@ void Service::startRun(const Json& message) {
 
 void Service::runPages(const Json& message) {
     const std::string run = message.value("run", "");
+    bool reset = false;
 
     try {
         std::shared_lock guard(opsLock_);
@@ -171,14 +176,30 @@ void Service::runPages(const Json& message) {
             },
             [&](int page, const std::vector<std::string>& texts) { return translate(run, page, texts); }, stopRun_);
 
+        reset = result.lostDevice;
+
         if (stopRun_) {
             events_.send({{"event", "run-done"}, {"run", run}, {"cancelled", true}});
-        } else {
+        } else if (!reset) {
             events_.send({{"event", "run-done"}, {"run", run}, {"cancelled", false}, {"seconds", result.seconds}});
         }
     } catch (const std::exception& error) {
         failPending("The run failed.");
-        events_.send({{"event", "run-failed"}, {"run", run}, {"message", firstLine(error.what())}});
+        reset = lostDevice(error);
+
+        if (!reset) {
+            events_.send({{"event", "run-failed"}, {"run", run}, {"message", firstLine(error.what())}});
+        }
+    }
+
+    if (reset) {
+        renewOps();
+
+        if (!stopRun_) {
+            events_.send({{"event", "run-failed"},
+                          {"run", run},
+                          {"message", "The graphics card was reset during the run. Start it again to finish the pages that are left."}});
+        }
     }
 
     std::scoped_lock guard(runLock_);

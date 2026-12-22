@@ -42,6 +42,8 @@ struct RunResult {
     int done = 0;
     int failed = 0;
     double seconds = 0;
+    // The graphics card was reset, so the pages after that were not started.
+    bool lostDevice = false;
 };
 
 // The run's events without the run id: page-started, stage, page-done and page-failed.
