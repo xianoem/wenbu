@@ -234,6 +234,89 @@ describe('LlmClient', () => {
     }),
   )
 
+  const claudeReply = {
+    id: 'msg_1',
+    type: 'message',
+    role: 'assistant',
+    model: 'claude',
+    content: [{ type: 'text', text: 'Hello', citations: null }],
+    stop_reason: 'end_turn',
+    stop_sequence: null,
+    usage: {
+      cache_creation: null,
+      cache_creation_input_tokens: null,
+      cache_read_input_tokens: null,
+      input_tokens: 1,
+      output_tokens: 1,
+      service_tier: null,
+    },
+  }
+
+  const newClaude = (toggle: boolean) =>
+    LlmModel.make({ ...claude, id: 'claude-new', reasoning: { toggle, efforts: ['low', 'high'] } })
+
+  const settingsSent = Effect.fnUntraced(function* (
+    provider: LlmConnection['provider'],
+    model: LlmModel,
+    reasoning: string,
+    known = true,
+  ) {
+    const requests: Array<{ readonly url: string; readonly body: Record<string, unknown> }> = []
+    const { model: _model, ...runtime } = runtimeFor({ provider, model, reasoning })
+
+    yield* complete(
+      known ? { ...runtime, model } : { ...runtime, model: undefined },
+      capture(() => (provider === 'anthropic' ? claudeReply : deepseekReply), requests),
+    )
+
+    const {
+      model: _id,
+      messages: _messages,
+      system: _system,
+      ...settings
+    } = requests[0]?.body ?? {}
+
+    return settings
+  })
+
+  it.effect('sends each Claude model only the settings it accepts', () =>
+    Effect.gen(function* () {
+      const limit = { max_tokens: 4096 }
+      const older = yield* settingsSent('anthropic', claude, 'default')
+      const newer = yield* settingsSent('anthropic', newClaude(true), 'default')
+      const effort = yield* settingsSent('anthropic', newClaude(true), 'high')
+      const off = yield* settingsSent('anthropic', newClaude(true), 'off')
+      const alwaysOn = yield* settingsSent('anthropic', newClaude(false), 'off')
+      const noBudget = yield* settingsSent('anthropic', newClaude(false), 'thinking')
+      const unknown = yield* settingsSent('anthropic', claude, 'default', false)
+
+      assert.deepStrictEqual(older, { ...limit, temperature: 0.7 })
+      assert.deepStrictEqual(newer, limit)
+      assert.deepStrictEqual(effort, { ...limit, output_config: { effort: 'high' } })
+      assert.deepStrictEqual(off, { ...limit, thinking: { type: 'disabled' } })
+      assert.deepStrictEqual(alwaysOn, limit)
+      assert.deepStrictEqual(noBudget, limit)
+      assert.deepStrictEqual(unknown, limit)
+    }),
+  )
+
+  it.effect('leaves sampling and max_tokens out for OpenAI reasoning models', () =>
+    Effect.gen(function* () {
+      const reasoner = LlmModel.make({ ...deepseek, provider: 'openai', id: 'gpt-reasoner' })
+      const { reasoning: _reasoning, ...plain } = reasoner
+
+      assert.deepStrictEqual(yield* settingsSent('openai', reasoner, 'high'), {
+        max_completion_tokens: 4096,
+        reasoning_effort: 'high',
+      })
+
+      assert.deepStrictEqual(
+        yield* settingsSent('openai', LlmModel.make({ ...plain, id: 'gpt-plain' }), 'default'),
+        { max_tokens: 4096, temperature: 0.7, top_p: 0.9 },
+      )
+    }),
+  )
+
   it.effect('sends a picture to a model that reads images', () => {
     const requests: Array<{ readonly url: string; readonly body: Record<string, unknown> }> = []
 

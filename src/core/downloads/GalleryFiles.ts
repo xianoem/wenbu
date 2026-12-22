@@ -57,6 +57,9 @@ export const galleryFolder = (
   return path.join(settings.folder, title)
 }
 
+export const separateFolder = (folder: string, source: SourceId, gallery: Gallery) =>
+  `${folder} (${safeName(`${sourceName(source)} ${gallery.id}`)})`
+
 export const pageStem = (number: number, total: number) =>
   String(number).padStart(Math.max(3, String(total).length), '0')
 
@@ -117,6 +120,24 @@ export const GalleryDetails = Schema.Struct({
   chapterOf: Schema.optional(
     Schema.Struct({ title: Schema.String, from: Schema.Int, to: Schema.Int }),
   ),
+})
+
+const DetailsOwner = Schema.fromJsonString(
+  Schema.Struct({ source: GalleryDetails.fields.source, id: GalleryDetails.fields.id }),
+)
+
+export const belongsToOther = Effect.fnUntraced(function* (
+  file: string,
+  source: SourceId,
+  gallery: Gallery,
+) {
+  const fs = yield* FileSystem.FileSystem
+
+  return yield* fs.readFileString(file).pipe(
+    Effect.flatMap((text) => Schema.decodeEffect(DetailsOwner)(text)),
+    Effect.map((owner) => owner.id !== gallery.id || owner.source !== sourceName(source)),
+    Effect.orElseSucceed(() => false),
+  )
 })
 
 export const encodeDetails = Schema.encodeEffect(Schema.fromJsonString(GalleryDetails))

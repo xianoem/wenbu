@@ -1,6 +1,6 @@
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import { describe, expect, it } from '@effect/vitest'
-import { Context, Effect, FileSystem, Layer, Path } from 'effect'
+import { Context, Effect, FileSystem, Layer, Option, Path } from 'effect'
 import { ScreenAiOcr } from './ScreenAiOcr'
 
 const blank = (width: number, height: number) => ({
@@ -63,6 +63,23 @@ describe('ScreenAiOcr', () => {
 
       expect(crash.message).toBe('Screen AI stopped while reading the image.')
       expect(after.paragraphs).not.toHaveLength(0)
+      expect(yield* startedFolders).toHaveLength(2)
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+
+  it.live('starts a new helper after a request is cancelled, so replies never mix', () =>
+    Effect.gen(function* () {
+      const { ocr, startedFolders } = yield* setup
+
+      yield* ocr.recognize('plugins/153.05', blank(8, 8))
+
+      const cancelled = yield* ocr
+        .recognize('plugins/153.05', blank(2, 1))
+        .pipe(Effect.timeoutOption('200 millis'))
+
+      yield* ocr.recognize('plugins/153.05', blank(8, 8))
+
+      expect(Option.isNone(cancelled)).toBe(true)
       expect(yield* startedFolders).toHaveLength(2)
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )

@@ -1825,6 +1825,40 @@ describe('GameTranslation', () => {
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
   )
 
+  it.live('keeps a translation when the shorter one lost its control codes', () =>
+    Effect.gen(function* () {
+      const { translation, game, folder, finished } = yield* setup([])
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+
+      yield* fs.writeFileString(
+        path.join(folder, 'www', 'data', 'Map001.json'),
+        yield* encodeJson(
+          messagesMap([`${'あ'.repeat(30)}\\C[2]${'い'.repeat(30)}`, 'う'.repeat(30)]),
+        ),
+      )
+
+      yield* translation.startTranslation({ gameId: game.id })
+      yield* finished
+
+      const list = translation.listTranslationLines({
+        gameId: game.id,
+        filter: 'too-long',
+        query: '',
+        limit: 10,
+      })
+
+      const coded = (yield* list).lines.find((line) => line.sourceText.includes('\\C[2]'))
+      const target = { gameId: game.id, entryId: coded?.entryId ?? '' }
+      const refused = yield* Effect.flip(translation.shortenTranslationLine(target))
+      const result = yield* translation.shortenTooLongLines({ gameId: game.id })
+
+      expect(refused.message).toBe('The shorter text lost its control codes. Try again.')
+      expect(result).toEqual({ shortened: 1, tooLong: 1 })
+      expect((yield* list).lines).toEqual([coded])
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  )
+
   it.live('counts lines that stay the same and never sends lines of control codes only', () =>
     Effect.gen(function* () {
       const { translation, game, folder, finished } = yield* setup([])

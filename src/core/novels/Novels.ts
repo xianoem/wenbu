@@ -695,7 +695,11 @@ export const NovelsRpcLive = NovelsRpc.toLayer(
       const running = jobs.get(key)
 
       if (running !== undefined) {
-        return running
+        const kept = { ...running, ahead: running.ahead && ahead }
+
+        jobs.set(key, kept)
+
+        return kept
       }
 
       const current = yield* settings

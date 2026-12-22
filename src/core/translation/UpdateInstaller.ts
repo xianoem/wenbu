@@ -5,6 +5,16 @@ import type { PlannedFile } from './GameUpdate'
 
 export const updatesFolder = '.wenbu-updates'
 
+class BackupNeeded extends Schema.TaggedError<BackupNeeded>()('BackupNeeded', {
+  message: Schema.String,
+}) {}
+
+type ReportInstall = (
+  step: 'unpack' | 'backup' | 'move',
+  done: number,
+  total: number,
+) => Effect.Effect<void>
+
 const Manifest = Schema.Struct({
   replaced: Schema.Array(Schema.String),
   added: Schema.Array(Schema.String),
@@ -85,16 +95,15 @@ export const titleInZip = Effect.fnUntraced(function* (
   return titleOf(engine, yield* readZipEntry(archive, entry))
 })
 
-export const installFiles = Effect.fnUntraced(function* (
+const placeFiles = Effect.fnUntraced(function* (
+  backup: string,
   folder: string,
   archive: string,
   files: ReadonlyArray<PlannedFile>,
-  stamp: string,
-  report: (step: 'unpack' | 'backup' | 'move', done: number, total: number) => Effect.Effect<void>,
+  report: ReportInstall,
 ) {
   const fs = yield* FileSystem.FileSystem
   const path = yield* Path.Path
-  const backup = path.join(folder, updatesFolder, stamp)
   const staged = path.join(backup, 'new')
   const old = path.join(backup, 'old')
   const total = files.reduce((sum, file) => sum + file.entry.size, 0)
@@ -139,15 +148,46 @@ export const installFiles = Effect.fnUntraced(function* (
         yield* report('move', moved.length, files.length)
         yield* fs.makeDirectory(path.dirname(inGame(file)), { recursive: true })
         yield* fs.remove(inGame(file), { force: true })
-        yield* fs.rename(path.join(staged, ...file.path.split('/')), inGame(file))
         moved.push(file.path)
+        yield* fs.rename(path.join(staged, ...file.path.split('/')), inGame(file))
       }),
     { discard: true },
-  ).pipe(Effect.tapError(() => restoreFiles(folder, backup, moved).pipe(Effect.ignore)))
+  ).pipe(
+    Effect.tapError(() =>
+      restoreFiles(folder, backup, moved).pipe(
+        Effect.mapError(
+          () =>
+            new BackupNeeded({
+              message: `The update failed and some game files could not be put back. They are saved in ${path.join(updatesFolder, path.basename(backup), 'old')}.`,
+            }),
+        ),
+      ),
+    ),
+  )
 
   yield* fs.remove(staged, { recursive: true, force: true })
 
   return { backup, replaced: replaced.length, added: added.length }
+})
+
+export const installFiles = Effect.fnUntraced(function* (
+  folder: string,
+  archive: string,
+  files: ReadonlyArray<PlannedFile>,
+  stamp: string,
+  report: ReportInstall,
+) {
+  const fs = yield* FileSystem.FileSystem
+  const path = yield* Path.Path
+  const backup = path.join(folder, updatesFolder, stamp)
+
+  return yield* placeFiles(backup, folder, archive, files, report).pipe(
+    Effect.tapError((error) =>
+      Schema.is(BackupNeeded)(error)
+        ? Effect.void
+        : fs.remove(backup, { recursive: true, force: true }).pipe(Effect.ignore),
+    ),
+  )
 })
 
 const restoreFiles = Effect.fnUntraced(function* (
@@ -164,19 +204,25 @@ const restoreFiles = Effect.fnUntraced(function* (
 
   const only = paths === undefined ? undefined : new Set(paths)
 
-  for (const file of manifest.added) {
-    if (only === undefined || only.has(file)) {
-      yield* fs.remove(path.join(folder, ...file.split('/')), { force: true })
-    }
-  }
+  const isWanted = (file: string) => only === undefined || only.has(file)
+  const inGame = (file: string) => path.join(folder, ...file.split('/'))
 
-  for (const file of manifest.replaced) {
-    if (only === undefined || only.has(file)) {
-      yield* fs.copyFile(
-        path.join(backup, 'old', ...file.split('/')),
-        path.join(folder, ...file.split('/')),
-      )
-    }
+  const [, failures] = yield* Effect.partition(
+    [
+      ...manifest.added
+        .filter((file) => isWanted(file))
+        .map((file) => fs.remove(inGame(file), { force: true })),
+      ...manifest.replaced
+        .filter((file) => isWanted(file))
+        .map((file) => fs.copyFile(path.join(backup, 'old', ...file.split('/')), inGame(file))),
+    ],
+    (restore) => restore,
+  )
+
+  const [failure] = failures
+
+  if (failure !== undefined) {
+    return yield* Effect.fail(failure)
   }
 })
 

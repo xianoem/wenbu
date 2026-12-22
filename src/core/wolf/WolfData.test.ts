@@ -171,4 +171,33 @@ layer(TestLayer)('WOLF RPG game data', (it) => {
       ])
     }).pipe(Effect.scoped),
   )
+
+  it.effect('keeps the archive of an update installed over a translated game', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const gameData = yield* GameData
+      const game = yield* makeWolfGame
+      const archive = path.join(game.folderPath, 'Data.wolf')
+
+      yield* gameData.saveOriginals(game)
+      yield* gameData.restoreOriginals(game)
+      yield* gameData.restoreArchives(game)
+
+      expect(yield* fs.readFileString(archive)).toBe('WOLF')
+
+      expect((yield* fs.readDirectory(game.folderPath)).toSorted()).toEqual([
+        'Data.wenbu-original',
+        'Data.wolf',
+        'Game.exe',
+      ])
+
+      yield* fs.writeFileString(archive, 'WOLF 1.1')
+      yield* gameData.discardOriginals(game)
+
+      expect(yield* fs.readFileString(archive)).toBe('WOLF 1.1')
+      expect(yield* gameData.saveOriginals(game)).toBe('unpacked')
+      expect(yield* fs.readFileString(`${archive}.wenbu-backup`)).toBe('WOLF 1.1')
+    }).pipe(Effect.scoped),
+  )
 })

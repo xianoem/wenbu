@@ -1,6 +1,16 @@
 import * as NodeSocket from '@effect/platform-node/NodeSocket'
 import * as NodeSocketServer from '@effect/platform-node/NodeSocketServer'
-import { Effect, FileSystem, Option, Path, Predicate, Schedule, Schema, Stream } from 'effect'
+import {
+  Crypto,
+  Effect,
+  FileSystem,
+  Option,
+  Path,
+  Predicate,
+  Schedule,
+  Schema,
+  Stream,
+} from 'effect'
 import { HttpClient, HttpClientResponse } from 'effect/http'
 import { Socket } from 'effect/socket'
 import type { Game } from '#contract/Library'
@@ -14,6 +24,8 @@ export type NwjsTransport = 'devtools' | 'bridge'
 
 export interface NwjsLaunch {
   readonly transport: NwjsTransport
+  /** The bridge drops every connection that does not open with this. */
+  readonly token: string
   readonly port: number
   readonly args: ReadonlyArray<string>
 }
@@ -122,7 +134,11 @@ export const restoreFiles = Effect.fn('NwjsRuntime.restoreFiles')(
   Effect.mapError(() => failed("The game's package.json could not be restored.")),
 )
 
-const writeBridge = Effect.fn('NwjsRuntime.writeBridge')(function* (game: Game, port: number) {
+const writeBridge = Effect.fn('NwjsRuntime.writeBridge')(function* (
+  game: Game,
+  port: number,
+  token: string,
+) {
   const fs = yield* FileSystem.FileSystem
   const files = yield* paths(game)
 
@@ -145,7 +161,12 @@ const writeBridge = Effect.fn('NwjsRuntime.writeBridge')(function* (game: Game, 
 
   const write = Effect.gen(function* () {
     yield* fs.copyFile(files.manifest, files.backup)
-    yield* fs.writeFileString(files.bridge, bridgeSource.replace('__WENBU_PORT__', String(port)))
+
+    yield* fs.writeFileString(
+      files.bridge,
+      bridgeSource.replace('__WENBU_PORT__', String(port)).replace('__WENBU_TOKEN__', token),
+    )
+
     yield* fs.writeFileString(files.manifest, patched)
   })
 
@@ -171,16 +192,18 @@ const freePort = Effect.scoped(
 export const planLaunch = Effect.fn('NwjsRuntime.planLaunch')(function* (game: Game) {
   const transport = yield* chooseTransport(game)
   const port = yield* freePort
+  const token = yield* Effect.orDie((yield* Crypto.Crypto).randomUUIDv4())
 
   if (transport === 'bridge') {
-    yield* writeBridge(game, port)
+    yield* writeBridge(game, port, token)
 
-    return { transport, port, args: [] } satisfies NwjsLaunch
+    return { transport, port, token, args: [] } satisfies NwjsLaunch
   }
 
   return {
     transport,
     port,
+    token,
     args: [`--remote-debugging-port=${port}`, '--remote-debugging-address=127.0.0.1'],
   } satisfies NwjsLaunch
 })
@@ -299,7 +322,7 @@ const splitLines = (buffer: string, chunk: string) => {
   return [rest, lines.filter((line) => line.trim() !== '')] as const
 }
 
-const bridgeEvaluator = Effect.fnUntraced(function* (port: number) {
+const bridgeEvaluator = Effect.fnUntraced(function* (port: number, token: string) {
   const socket = yield* NodeSocket.makeNet({ host: '127.0.0.1', port })
 
   const reader = yield* socket.reader.pipe(
@@ -308,6 +331,9 @@ const bridgeEvaluator = Effect.fnUntraced(function* (port: number) {
   )
 
   const writer = yield* socket.writer
+
+  yield* writer.write(`${token}\n`).pipe(Effect.mapError(() => connectionLost()))
+
   const requests = yield* makeRequests<Evaluation>()
 
   yield* Stream.repeat(Stream.fromEffect(reader.pull), Schedule.forever).pipe(
@@ -362,7 +388,7 @@ export const connectNwjs = Effect.fn('NwjsRuntime.connect')(function* (
   const connection =
     launch.transport === 'devtools'
       ? yield* devtoolsEvaluator(launch.port)
-      : yield* bridgeEvaluator(launch.port)
+      : yield* bridgeEvaluator(launch.port, launch.token)
 
   if (launch.transport === 'bridge') {
     yield* restoreFiles(game)

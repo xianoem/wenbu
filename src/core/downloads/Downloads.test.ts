@@ -279,7 +279,52 @@ const setup = Effect.fn(function* (options: Options) {
 const watchLinks = (background: Background['Service']) =>
   background.saveSettings({ ...defaultBackgroundSettings, watchLinks: true })
 
+const sameTitle: Route = (url, request) => {
+  if (url === 'https://nhentai.net/api/v2/galleries/124') {
+    return Response.json({
+      ...nhentaiGallery,
+      id: 124,
+      pages: [{ number: 1, path: 'galleries/8/1.webp' }],
+    })
+  }
+
+  return url.endsWith('/galleries/8/1.webp') ? image('image/webp') : nhentai(url, request)
+}
+
 describe('Downloads', () => {
+  for (const saveDetails of [true, false]) {
+    it.live(
+      `keeps galleries with the same title apart when details are ${saveDetails ? 'saved' : 'not saved'}`,
+      () =>
+        Effect.gen(function* () {
+          const { client, folder, path, fs, settle } = yield* setup({
+            route: sameTitle,
+            settings: { saveDetails },
+          })
+
+          const [first, second] = yield* Effect.all(
+            [
+              client.startDownload({ url: 'https://nhentai.net/g/123/' }),
+              client.startDownload({ url: 'https://nhentai.net/g/124/' }),
+            ].map((start) => Effect.flatMap(start, (id) => settle(id))),
+            { concurrency: 'unbounded' },
+          )
+
+          const folders = [first?.folder ?? '', second?.folder ?? '']
+
+          const again = yield* settle(
+            yield* client.startDownload({ url: 'https://nhentai.net/g/124/' }),
+          )
+
+          assert.strictEqual(new Set(folders).size, 2)
+          assert.include(folders, path.join(folder, 'Summer Festival'))
+          assert.include(yield* fs.readDirectory(folders[0] ?? ''), '002.png')
+          assert.include(yield* fs.readDirectory(folders[1] ?? ''), '001.webp')
+          assert.strictEqual(again.folder, folders[1])
+        }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+    )
+  }
+
   it.live('downloads every page into a folder named after the gallery', () =>
     Effect.gen(function* () {
       const { client, folder, path, fs, settle } = yield* setup({ route: nhentai })

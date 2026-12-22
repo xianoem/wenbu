@@ -52,7 +52,9 @@ import {
   chapterDetails,
   extensionFor,
   galleryDetails,
+  belongsToOther,
   galleryFolder,
+  separateFolder,
   detailsFile,
   encodeDetails,
   pageStem,
@@ -502,6 +504,37 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
       return response
     })
 
+    const claimFolder = Effect.fnUntraced(function* (
+      job: DownloadJob,
+      settings: DownloadSettings,
+      gallery: Gallery,
+    ) {
+      const preferred = galleryFolder(path, settings, job.source, gallery)
+
+      const described = yield* Effect.forEach(
+        [preferred, ...partsOf(preferred, gallery, job.chapters).map((part) => part.folder)],
+        (folder) => belongsToOther(path.join(folder, detailsFile), job.source, gallery),
+      )
+
+      return yield* SubscriptionRef.modify(jobs, (all) => {
+        const taken =
+          described.includes(true) ||
+          all.some(
+            (other) =>
+              other.url !== job.url && other.folder?.toLowerCase() === preferred.toLowerCase(),
+          )
+
+        const folder = taken ? separateFolder(preferred, job.source, gallery) : preferred
+
+        return [
+          folder,
+          all.map((other) =>
+            other.id === job.id ? DownloadJob.make({ ...other, folder }) : other,
+          ),
+        ]
+      })
+    })
+
     const execute = Effect.fnUntraced(function* (id: string) {
       const job = yield* Effect.flatMap(find(id), (found) =>
         Option.match(found, {
@@ -532,7 +565,7 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
         return yield* new SourceProblem({ reason: 'failed', message: outOfRange })
       }
 
-      const folder = job.folder ?? galleryFolder(path, settings, job.source, gallery)
+      const folder = job.folder ?? (yield* claimFolder(job, settings, gallery))
       const parts = partsOf(folder, gallery, job.chapters)
 
       yield* disk.ensure(folder, nextFileBytes)

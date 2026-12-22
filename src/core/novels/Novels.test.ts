@@ -4,11 +4,13 @@ import { Effect, FileSystem, Layer, Option, Path, Predicate, Schema, Stream } fr
 import { LanguageModel, type Prompt, type Response } from 'effect/ai'
 import { KeyValueStore } from 'effect/persistence'
 import { RpcTest } from 'effect/rpc'
+import { TestClock } from 'effect/testing'
 import {
   AddNovelTerm,
   AskAnswer,
   AddTerm,
   CreateGlossary,
+  DismissTerm,
   NovelsError,
   NovelsRpc,
   PickGlossaries,
@@ -95,10 +97,14 @@ const echoModel = LanguageModel.make({
 
     const reply = `${lines.join('\n')}\n+|輕煙|Qingyan|character|f\n`
 
-    return Stream.fromIterable<Response.StreamPartEncoded>([
+    const parts = Stream.fromIterable<Response.StreamPartEncoded>([
       { type: 'text-delta', id: '1', delta: reply },
       { type: 'finish', reason: 'stop', usage, response: undefined },
     ])
+
+    return userText(options.prompt).includes('很慢')
+      ? Stream.unwrap(Effect.as(Effect.sleep('1 minute'), parts))
+      : parts
   },
 })
 
@@ -349,6 +355,78 @@ describe('Novels', () => {
 
       expect(view.paragraphs[0]?.translated).toBe('Ding Song woke.')
       expect(view.next).toBe(2)
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect('keeps translating a chapter ahead once it is opened', () =>
+    Effect.gen(function* () {
+      const client = yield* setup
+      const id = yield* client.createNovel({ title: '雨夜來信', language: 'zh' })
+
+      yield* client.saveNovelSettings({
+        presetId: 'fast',
+        targetLanguage: 'English',
+        readAhead: 1,
+        contentFlags: [],
+      })
+
+      yield* client.pasteChapters({
+        novelId: id,
+        text: '第一章 雨\n他回頭。\n第二章 信\n她走得很慢。\n第三章 夜\n她笑了。',
+        startAt: null,
+      })
+
+      yield* client.openChapter({ novelId: id, number: 1 })
+      yield* settle
+
+      expect((yield* client.openChapter({ novelId: id, number: 2 })).state).toBe('translating')
+
+      yield* settle
+      yield* TestClock.adjust('1 minute')
+
+      const view = yield* lastView(client.watchChapter({ novelId: id, number: 2 }))
+
+      expect(view?.state).toBe('translated')
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect('renames whole words only, whatever characters the new name has', () =>
+    Effect.gen(function* () {
+      const client = yield* setup
+      const id = yield* client.createNovel({ title: '雨夜來信', language: 'zh' })
+
+      yield* client.pasteChapters({ novelId: id, text: '第一章 雨\n丁松言醒來。', startAt: null })
+      yield* client.openChapter({ novelId: id, number: 1 })
+      yield* lastView(client.watchChapter({ novelId: id, number: 1 }))
+
+      const renamed = Effect.fnUntraced(function* (names: ReadonlyArray<string>) {
+        const term = { original: '醒', kind: 'other' as const, gender: null, note: null }
+
+        const termId = yield* client.editGlossary({
+          edit: AddNovelTerm.make({ novelId: id, ...term, translation: names[0] ?? '' }),
+        })
+
+        for (const translation of names.slice(1)) {
+          yield* client.editGlossary({
+            edit: UpdateNovelTerm.make({
+              novelId: id,
+              termId: termId ?? '',
+              ...term,
+              translation,
+            }),
+          })
+        }
+
+        yield* client.editGlossary({
+          edit: DismissTerm.make({ novelId: id, termId: termId ?? '' }),
+        })
+
+        return (yield* client.openChapter({ novelId: id, number: 1 })).paragraphs[0]?.translated
+      })
+
+      expect(yield* renamed(['Song', 'Pine'])).toBe('Ding Songyan woke.')
+      expect(yield* renamed(['woke', '"woke" \\ $&'])).toBe('Ding Songyan "woke" \\ $&.')
+      expect(yield* renamed(['"woke" \\ $&', 'rose'])).toBe('Ding Songyan rose.')
     }).pipe(Effect.scoped),
   )
 

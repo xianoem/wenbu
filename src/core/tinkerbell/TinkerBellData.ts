@@ -358,6 +358,7 @@ export const makeTinkerBellData = Effect.gen(function* () {
     hasOriginals,
     saveOriginals,
     restoreOriginals,
+    restoreArchives: (_game: TinkerBellGame) => Effect.void,
     discardOriginals,
     dataHashes,
     originalHashes,

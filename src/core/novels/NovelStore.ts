@@ -8,6 +8,7 @@ import {
   TermKind,
   TermOrigin,
 } from '#contract/Novels'
+import { replaceWholeWords } from './WholeWords'
 
 const Strings = Schema.fromJsonString(Schema.Array(Schema.String))
 
@@ -384,11 +385,11 @@ export class NovelStore extends Context.Service<
         Result: Schema.Struct({
           number: Schema.Int,
           target_language: Schema.String,
-          paragraphs: Schema.String,
+          paragraphs: TranslationRow.fields.paragraphs,
         }),
         execute: ({ novelId, text }) => sql`
           SELECT number, target_language, paragraphs FROM novel_chapter_translations
-          WHERE novel_id = ${novelId} AND instr(paragraphs, ${text}) > 0
+          WHERE novel_id = ${novelId} AND instr(paragraphs, ${JSON.stringify(text).slice(1, -1)}) > 0
         `,
       })
 
@@ -665,14 +666,26 @@ export class NovelStore extends Context.Service<
 
             const rows = yield* Effect.orDie(withText({ novelId, text: from }))
 
+            const renamed: Array<number> = []
+
             for (const row of rows) {
+              const paragraphs = row.paragraphs.map((paragraph) =>
+                paragraph === null ? null : replaceWholeWords(paragraph, from, to),
+              )
+
+              if (paragraphs.every((paragraph, index) => paragraph === row.paragraphs[index])) {
+                continue
+              }
+
               yield* Effect.orDie(sql`
-              UPDATE novel_chapter_translations SET paragraphs = ${row.paragraphs.replaceAll(from, to)}
+              UPDATE novel_chapter_translations SET paragraphs = ${yield* Effect.orDie(encodeParagraphs(paragraphs))}
               WHERE novel_id = ${novelId} AND number = ${row.number} AND target_language = ${row.target_language}
             `)
+
+              renamed.push(row.number)
             }
 
-            return rows.map((row) => row.number)
+            return renamed
           },
         ),
         textSources: (novelId) => Effect.orDie(allTextSources(novelId)),

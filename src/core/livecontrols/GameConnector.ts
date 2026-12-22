@@ -1,4 +1,4 @@
-import { Context, Effect, type FileSystem, Layer, type Path, type Scope } from 'effect'
+import { Context, type Crypto, Effect, type FileSystem, Layer, type Path, type Scope } from 'effect'
 import type { HttpClient } from 'effect/http'
 import type { Game } from '#contract/Library'
 import { attachesToRunningGame, LiveControlsError } from '#contract/LiveControls'
@@ -31,7 +31,7 @@ export class GameConnector extends Context.Service<
       const host = yield* LunaHookHost
 
       const context = yield* Effect.context<
-        RgssBridge | FileSystem.FileSystem | Path.Path | HttpClient.HttpClient
+        RgssBridge | Crypto.Crypto | FileSystem.FileSystem | Path.Path | HttpClient.HttpClient
       >()
 
       const rgss: Connector = {

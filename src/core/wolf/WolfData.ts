@@ -375,24 +375,32 @@ export const makeWolfData = Effect.gen(function* () {
     return yield* locked(restoreText(game))
   })
 
+  const putArchivesBack = Effect.fnUntraced(function* (game: WolfGame) {
+    const aside = yield* asideArchivesOf(game)
+
+    if (aside.length === 0) {
+      return
+    }
+
+    yield* removeUnpacked(game)
+
+    for (const archive of aside) {
+      const target = archive.slice(0, -asideSuffix.length)
+
+      yield* fs
+        .rename(archive, target)
+        .pipe(fail(`${path.basename(target)} could not be restored. Close the game and try again.`))
+    }
+  })
+
+  const restoreArchives = Effect.fn('WolfData.restoreArchives')(function* (game: WolfGame) {
+    yield* locked(putArchivesBack(game))
+  })
+
   const discardOriginals = Effect.fn('WolfData.discardOriginals')(function* (game: WolfGame) {
     yield* locked(
       Effect.gen(function* () {
-        const aside = yield* asideArchivesOf(game)
-
-        if (aside.length > 0) {
-          yield* removeUnpacked(game)
-
-          for (const archive of aside) {
-            yield* fs
-              .rename(archive, archive.slice(0, -asideSuffix.length))
-              .pipe(
-                fail(
-                  `${path.basename(archive.slice(0, -asideSuffix.length))} could not be restored. Close the game and try again.`,
-                ),
-              )
-          }
-        }
+        yield* putArchivesBack(game)
 
         for (const folder of [originalOf(game), workOf(game)]) {
           yield* fs
@@ -537,6 +545,7 @@ export const makeWolfData = Effect.gen(function* () {
     hasOriginals,
     saveOriginals,
     restoreOriginals,
+    restoreArchives,
     discardOriginals,
     dataHashes,
     originalHashes,

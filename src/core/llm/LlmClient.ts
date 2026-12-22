@@ -85,12 +85,32 @@ const thinkingBudget = (model: LlmModel | undefined, maxOutputTokens: number) =>
   return Math.min(Math.max(budget?.min ?? 1024, half), budget?.max ?? Number.POSITIVE_INFINITY)
 }
 
-// Anthropic rejects temperature and top P alongside thinking or effort.
-const anthropicConfig = ({ preset, model }: PresetRuntime) => {
+// Claude models that think without a budget reject temperature and top P. The others take one of the two.
+const anthropicSampling = ({ preset, model }: PresetRuntime) => {
+  if (model === undefined || !thinksWithBudget(model)) {
+    return {}
+  }
+
+  return preset.temperature === 1 && preset.topP < 1
+    ? { top_p: preset.topP }
+    : { temperature: Math.min(preset.temperature, 1) }
+}
+
+const thinksWithBudget = ({ reasoning }: LlmModel) =>
+  reasoning === undefined || reasoning.budget !== undefined
+
+const canStopThinking = (model: LlmModel) =>
+  model.reasoning?.toggle === true || thinksWithBudget(model)
+
+const anthropicConfig = (runtime: PresetRuntime) => {
+  const { preset, model } = runtime
   const base = { max_tokens: preset.maxOutputTokens }
-  const sampling = { temperature: preset.temperature, top_p: preset.topP }
 
   if (preset.reasoning === 'thinking') {
+    if (model?.reasoning?.budget === undefined) {
+      return base
+    }
+
     return {
       ...base,
       thinking: {
@@ -101,11 +121,13 @@ const anthropicConfig = ({ preset, model }: PresetRuntime) => {
   }
 
   if (preset.reasoning === 'off') {
-    return { ...base, ...sampling, thinking: { type: 'disabled' as const } }
+    return model !== undefined && canStopThinking(model)
+      ? { ...base, ...anthropicSampling(runtime), thinking: { type: 'disabled' as const } }
+      : base
   }
 
   if (preset.reasoning === 'default') {
-    return { ...base, ...sampling }
+    return { ...base, ...anthropicSampling(runtime) }
   }
 
   const effort = isAnthropicEffort(preset.reasoning) ? preset.reasoning : 'high'
@@ -129,6 +151,16 @@ const reasoningEffort = (reasoning: string) => {
   return { reasoning_effort: reasoning }
 }
 
+// OpenAI's own reasoning models reject max_tokens, temperature and top P.
+const openAiLimits = ({ preset, connection, model }: PresetRuntime) =>
+  connection.provider === 'openai' && model?.reasoning !== undefined
+    ? { max_completion_tokens: preset.maxOutputTokens }
+    : {
+        temperature: preset.temperature,
+        top_p: preset.topP,
+        max_output_tokens: preset.maxOutputTokens,
+      }
+
 export const languageModelFor = (runtime: PresetRuntime) => {
   const { preset, connection, apiKey } = runtime
 
@@ -141,12 +173,7 @@ export const languageModelFor = (runtime: PresetRuntime) => {
 
   return OpenAiLanguageModel.layer({
     model: preset.modelId,
-    config: {
-      temperature: preset.temperature,
-      top_p: preset.topP,
-      max_output_tokens: preset.maxOutputTokens,
-      ...reasoningEffort(preset.reasoning),
-    },
+    config: { ...openAiLimits(runtime), ...reasoningEffort(preset.reasoning) },
   }).pipe(
     Layer.provide(
       OpenAiClient.layer({ apiKey, apiUrl: apiRoot(connection.provider, connection.apiUrl) }),

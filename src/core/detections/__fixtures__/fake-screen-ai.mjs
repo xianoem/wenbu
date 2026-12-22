@@ -31,6 +31,10 @@ process.stdin.on('data', (data) => {
       process.exit(1)
     }
 
+    if (width === 2 && height === 1) {
+      return
+    }
+
     process.stdout.write(`${JSON.stringify({ annotation, sent: [width, height] })}\n`)
   }
 })

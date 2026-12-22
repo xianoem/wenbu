@@ -10,6 +10,7 @@ import { characterBudget, type Fit, fitOf } from '#contract/TextFit'
 import type { TranslationItem } from '../rpgmaker/TextEntries'
 import {
   batchPrompt,
+  keepsFormatting,
   lineBreakRule,
   numberedLines,
   parseNumberedReply,
@@ -112,6 +113,38 @@ export const makeLineReview = (shared: TranslationShared, glossary: GameGlossary
     return parseNumberedReply(completion, batch, settings)
   })
 
+  const shortenBatch = Effect.fnUntraced(function* (
+    gameId: string,
+    settings: TranslationSettings,
+    fit: Fit | undefined,
+    batch: ReadonlyArray<TranslationItem>,
+  ) {
+    const prompt = shortenPrompt(settings.targetLanguage, fit, batch)
+    const found = yield* ask(gameId, settings, prompt, batch)
+
+    if (found.size === 0) {
+      return yield* failed('The model gave no shorter translation. Try again.')
+    }
+
+    const kept = batch.flatMap((item) => {
+      const text = found.get(item.id)
+
+      return text !== undefined && keepsFormatting(item.src, text, settings.formatting)
+        ? [[item.id, text] as const]
+        : []
+    })
+
+    if (kept.length === 0) {
+      return yield* failed('The shorter text lost its control codes. Try again.')
+    }
+
+    for (const [entryId, text] of kept) {
+      yield* lines.saveModelTranslation(gameId, entryId, text)
+    }
+
+    return kept.length
+  })
+
   const askForLine = Effect.fnUntraced(function* (
     gameId: string,
     item: TranslationItem,
@@ -153,39 +186,18 @@ export const makeLineReview = (shared: TranslationShared, glossary: GameGlossary
       })
     }
 
+    const settings = yield* getSettings
     const fit = fitOf(game.engine, line.context, translated, game.text?.window)
     const item = { id: entryId, src: translated, context: line.context, entryIds: [entryId] }
 
-    return yield* askForLine(
-      gameId,
-      item,
-      (settings) => Effect.succeed(shortenPrompt(settings.targetLanguage, fit, [item])),
-      'The model gave no shorter translation. Try again.',
-    )
+    yield* describePreset(settings)
+    yield* shortenBatch(gameId, settings, fit, [item])
+
+    return yield* lineOf(gameId, entryId)
   })
 
   const tooLongLines = Effect.fnUntraced(function* (game: Game) {
     return (yield* lines.lines(game.id)).filter((line) => isTooLong(game, line))
-  })
-
-  const shortenBatch = Effect.fnUntraced(function* (
-    gameId: string,
-    settings: TranslationSettings,
-    fit: Fit | undefined,
-    batch: ReadonlyArray<TranslationItem>,
-  ) {
-    const prompt = shortenPrompt(settings.targetLanguage, fit, batch)
-    const found = yield* ask(gameId, settings, prompt, batch)
-
-    if (found.size === 0) {
-      return yield* failed('The reply had none of the lines Wenbu asked for.')
-    }
-
-    for (const [entryId, text] of found) {
-      yield* lines.saveModelTranslation(gameId, entryId, text)
-    }
-
-    return found.size
   })
 
   /**

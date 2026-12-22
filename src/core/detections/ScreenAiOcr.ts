@@ -88,8 +88,7 @@ export class ScreenAiOcr extends Context.Service<
 
         yield* Effect.addFinalizer(() => stopCurrent)
 
-        const start = Effect.fnUntraced(function* (folder: string) {
-          const scope = yield* Scope.make()
+        const launch = Effect.fnUntraced(function* (folder: string, scope: Scope.Closeable) {
           const input = yield* Queue.unbounded<Uint8Array>()
           const lines = yield* Queue.unbounded<string, Cause.Done>()
           const { command, args } = helperCommand(folder)
@@ -132,13 +131,9 @@ export class ScreenAiOcr extends Context.Service<
               ),
             )
 
-          const ready = yield* next('30 seconds', 'Screen AI stopped while loading.').pipe(
-            Effect.tapError(() => Scope.close(scope, Exit.void)),
-          )
+          const ready = yield* next('30 seconds', 'Screen AI stopped while loading.')
 
           if (!('ready' in ready)) {
-            yield* Scope.close(scope, Exit.void)
-
             return yield* failed('error' in ready ? ready.error : 'Screen AI did not start.')
           }
 
@@ -159,6 +154,14 @@ export class ScreenAiOcr extends Context.Service<
           return helper
         })
 
+        const start = Effect.fnUntraced(function* (folder: string) {
+          const scope = yield* Scope.make()
+
+          return yield* launch(folder, scope).pipe(
+            Effect.onError(() => Scope.close(scope, Exit.void)),
+          )
+        })
+
         const helperFor = Effect.fnUntraced(function* (folder: string) {
           if (current?.folder === folder) {
             return current
@@ -177,7 +180,7 @@ export class ScreenAiOcr extends Context.Service<
           const helper = yield* helperFor(folder)
           const sent = fitWithin(image, helper.maxDimension)
 
-          const reply = yield* helper.send(frameOf(sent)).pipe(Effect.tapError(() => stopCurrent))
+          const reply = yield* helper.send(frameOf(sent)).pipe(Effect.onError(() => stopCurrent))
 
           if ('error' in reply) {
             return yield* failed(reply.error)

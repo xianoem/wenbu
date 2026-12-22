@@ -2,6 +2,7 @@ import * as NodeServices from '@effect/platform-node/NodeServices'
 import { assert, describe, expect, it } from '@effect/vitest'
 import { Context, Effect, FileSystem, Layer, Option, Path } from 'effect'
 import { RpcTest } from 'effect/rpc'
+import { SqlClient } from 'effect/sql'
 import { GameCandidate, LibraryRpc } from '#contract/Library'
 import * as Database from '../platform/Database'
 import { DiskSpace } from '../platform/DiskSpace'
@@ -280,6 +281,45 @@ describe('Library', () => {
       yield* library.removeGame({ id: game.id })
 
       expect(yield* library.listGames()).toEqual([])
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  )
+
+  it.effect('removes a game along with its In-Game Text and pictures', () =>
+    Effect.gen(function* () {
+      const library = yield* client
+      const sql = yield* SqlClient.SqlClient
+      const folder = yield* makeMvGame(['やあ'])
+      const game = yield* library.addGame({ path: folder })
+
+      yield* sql`INSERT INTO ingame_texts ${sql.insert({
+        game_id: game.id,
+        target_language: 'English',
+        source_key: 'やあ',
+        origin: 'text',
+        translated_text: 'Hi',
+        fit: 'fits',
+        first_seen_at: '2026-01-01T00:00:00.000Z',
+        updated_at: '2026-01-01T00:00:00.000Z',
+      })}`
+
+      yield* sql`INSERT INTO game_pictures ${sql.insert({
+        game_id: game.id,
+        picture: 'img/title.png',
+        file_size: 1,
+        modified_at: '2026-01-01T00:00:00.000Z',
+        width: 1,
+        height: 1,
+        lines: '[]',
+        group_key: '',
+        status: 'waiting',
+        scanned_at: '2026-01-01T00:00:00.000Z',
+      })}`
+
+      yield* library.removeGame({ id: game.id })
+
+      expect(yield* library.listGames()).toEqual([])
+      expect(yield* sql`SELECT game_id FROM ingame_texts`).toEqual([])
+      expect(yield* sql`SELECT game_id FROM game_pictures`).toEqual([])
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
   )
 

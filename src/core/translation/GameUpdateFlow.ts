@@ -15,14 +15,7 @@ import {
   type UpdateInstall,
   UpdateRow,
 } from './TranslationShared'
-import {
-  gameFiles,
-  installFiles,
-  restoreBackup,
-  titleInGame,
-  titleInZip,
-  updatesFolder,
-} from './UpdateInstaller'
+import { gameFiles, installFiles, restoreBackup, titleInGame, titleInZip } from './UpdateInstaller'
 
 const formatSize = (bytes: number) =>
   bytes >= 1024 ** 3
@@ -213,6 +206,7 @@ export const makeGameUpdateFlow = Effect.fnUntraced(function* (shared: Translati
 
       if (yield* gameData.hasOriginals(game)) {
         yield* gameData.restoreOriginals(game)
+        yield* gameData.restoreArchives(game)
       }
 
       const files = yield* installFiles(
@@ -222,14 +216,6 @@ export const makeGameUpdateFlow = Effect.fnUntraced(function* (shared: Translati
         stamp,
         (step, done, total) => setInstall(gameId, { step, done, total }),
       ).pipe(
-        Effect.tapError(() =>
-          fs
-            .remove(path.join(game.folderPath, updatesFolder, stamp), {
-              recursive: true,
-              force: true,
-            })
-            .pipe(Effect.ignore),
-        ),
         Effect.tapError(() =>
           translated ? applyEdits(gameId, true).pipe(Effect.ignore) : Effect.void,
         ),
@@ -274,6 +260,7 @@ export const makeGameUpdateFlow = Effect.fnUntraced(function* (shared: Translati
     yield* Effect.gen(function* () {
       if (yield* gameData.hasOriginals(game)) {
         yield* gameData.restoreOriginals(game)
+        yield* gameData.restoreArchives(game)
       }
 
       yield* restoreBackup(game.folderPath, install.backup)

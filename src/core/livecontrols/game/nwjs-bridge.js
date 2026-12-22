@@ -5,6 +5,7 @@
 
   var server = net.createServer(function (socket) {
     var buffer = ''
+    var trusted = false
 
     socket.setEncoding('utf8')
 
@@ -19,6 +20,17 @@
 
         buffer = buffer.slice(newline + 1)
         newline = buffer.indexOf('\n')
+
+        if (!trusted) {
+          if (line !== '__WENBU_TOKEN__') {
+            socket.destroy()
+
+            return
+          }
+
+          trusted = true
+          continue
+        }
 
         try {
           var request = JSON.parse(line)
