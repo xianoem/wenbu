@@ -6,6 +6,7 @@ import {
   Duration,
   Effect,
   Exit,
+  Fiber,
   Layer,
   type LogLevel,
   Option,
@@ -267,6 +268,7 @@ export class TranslationOverlay extends Context.Service<
 
         const hooks = yield* Ref.make<Hooks>({ version: 0, entries: new Map() })
         const active = yield* Ref.make<Option.Option<Session>>(Option.none())
+        const closing = yield* Ref.make<Option.Option<Fiber.Fiber<void>>>(Option.none())
         const diagnosticCount = yield* Ref.make(0)
 
         const patch = (f: (current: OverlayState) => OverlayState) =>
@@ -325,8 +327,15 @@ export class TranslationOverlay extends Context.Service<
             finish({ ...current, processIds: [], translating: false, canRetry: false }),
           )
 
-          yield* Effect.forkIn(Scope.close(session.scope, Exit.void), layerScope)
+          const closed = yield* Effect.forkIn(Scope.close(session.scope, Exit.void), layerScope)
+
+          yield* Ref.set(closing, Option.some(closed))
         })
+
+        // Two LunaHook helpers would answer on the same pipes.
+        const previousClosed = Effect.flatMap(Ref.getAndSet(closing, Option.none()), (fiber) =>
+          Option.isSome(fiber) ? Fiber.await(fiber.value) : Effect.void,
+        )
 
         const stopped = (session: Session, message: string) =>
           end(session, (current) => ({ ...current, status: 'stopped', message }))
@@ -789,6 +798,8 @@ export class TranslationOverlay extends Context.Service<
             settings.presetId === ''
               ? undefined
               : yield* llm.describe(settings.presetId).pipe(Effect.orElseSucceed(() => undefined))
+
+          yield* previousClosed
 
           const scope = yield* Scope.make()
 

@@ -114,6 +114,9 @@ export interface HookSession {
   readonly insertHook: (pid: number, code: string) => Effect.Effect<void, OverlayError>
 }
 
+const without = (pending: Pending, id: number): Pending =>
+  pending === undefined ? undefined : new Map([...pending].filter(([key]) => key !== id))
+
 const failed = (message: string) => new OverlayError({ reason: 'failed', message })
 
 const stopped = () => failed('LunaHook stopped unexpectedly.')
@@ -128,6 +131,11 @@ const replyError = (reply: ReplyLine) => {
     message: reply.error,
   })
 }
+
+/** The commands waiting for a reply, or undefined once the helper has stopped. */
+type Pending = ReadonlyMap<number, Deferred.Deferred<void, OverlayError>> | undefined
+
+const replyWithin = '30 seconds'
 
 export class LunaHookHost extends Context.Service<
   LunaHookHost,
@@ -146,7 +154,7 @@ export class LunaHookHost extends Context.Service<
           const input = yield* Queue.unbounded<string, Cause.Done>()
           const events = yield* Queue.unbounded<HostEvent, Cause.Done>()
           const ready = yield* Deferred.make<void, OverlayError>()
-          const pending = yield* Ref.make(new Map<number, Deferred.Deferred<void, OverlayError>>())
+          const pending = yield* Ref.make<Pending>(new Map())
           const nextId = yield* Ref.make(1)
 
           const { command, args } = helperCommand([
@@ -170,14 +178,7 @@ export class LunaHookHost extends Context.Service<
 
           const settle = (reply: ReplyLine) =>
             Effect.flatMap(
-              Ref.modify(pending, (map) => {
-                const deferred = map.get(reply.id)
-                const rest = new Map(map)
-
-                rest.delete(reply.id)
-
-                return [deferred, rest]
-              }),
+              Ref.modify(pending, (map) => [map?.get(reply.id), without(map, reply.id)]),
               (deferred) => {
                 if (deferred === undefined) {
                   return Effect.void
@@ -211,9 +212,9 @@ export class LunaHookHost extends Context.Service<
           const shutDown = Effect.gen(function* () {
             yield* Deferred.fail(ready, stopped())
 
-            const waiting = yield* Ref.getAndSet(pending, new Map())
+            const waiting = yield* Ref.getAndSet(pending, undefined)
 
-            yield* Effect.forEach(waiting.values(), (deferred) =>
+            yield* Effect.forEach(waiting?.values() ?? [], (deferred) =>
               Deferred.fail(deferred, stopped()),
             )
 
@@ -268,18 +269,35 @@ export class LunaHookHost extends Context.Service<
                 ...(code === undefined ? {} : { code }),
               }).pipe(Effect.orDie)
 
-              yield* Ref.update(pending, (map) => new Map(map).set(id, reply))
+              const running = yield* Ref.modify(pending, (map) =>
+                map === undefined ? [false, undefined] : [true, new Map(map).set(id, reply)],
+              )
+
+              if (!running) {
+                return yield* stopped()
+              }
+
               yield* Queue.offer(input, `${command}\n`)
 
-              return yield* Deferred.await(reply)
+              return yield* Deferred.await(reply).pipe(
+                Effect.ensuring(Ref.update(pending, (map) => without(map, id))),
+              )
             })
+
+          const sendInTime = (op: string, pid: number, code?: string) =>
+            send(op, pid, code).pipe(
+              Effect.timeoutOrElse({
+                duration: replyWithin,
+                orElse: () => Effect.fail(failed('LunaHook did not answer. Try again.')),
+              }),
+            )
 
           return {
             events: Stream.fromQueue(events),
-            attach: (pid) => send('attach', pid),
+            attach: (pid) => sendInTime('attach', pid),
             elevate: (pid) => send('elevate', pid),
-            detach: (pid) => send('detach', pid),
-            insertHook: (pid, code) => send('insertHook', pid, code),
+            detach: (pid) => sendInTime('detach', pid),
+            insertHook: (pid, code) => sendInTime('insertHook', pid, code),
           } satisfies HookSession
         })
 

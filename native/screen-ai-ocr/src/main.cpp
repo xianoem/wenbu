@@ -177,7 +177,11 @@ uint32_t littleEndian(const uint8_t *bytes)
 
 }
 
+#ifdef _WIN32
+int wmain(int argc, wchar_t **argv)
+#else
 int main(int argc, char **argv)
+#endif
 {
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
@@ -186,9 +190,9 @@ int main(int argc, char **argv)
 
     for (int index = 1; index + 1 < argc; ++index)
     {
-        if (std::string(argv[index]) == "--resources")
+        if (std::filesystem::path(argv[index]) == "--resources")
         {
-            resourceDir = std::filesystem::u8path(argv[index + 1]);
+            resourceDir = argv[index + 1];
         }
     }
 

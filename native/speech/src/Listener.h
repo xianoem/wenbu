@@ -15,6 +15,7 @@ struct transcribe_model;
 struct transcribe_session;
 struct transcribe_vad_session;
 struct transcribe_device_info;
+struct transcribe_model_load_params;
 
 namespace speech
 {
@@ -100,6 +101,7 @@ namespace speech
         std::string previousText;
         double previousEnd = -1e9;
 
+        std::optional<std::string> openModel(const transcribe_model_load_params &params);
         void onProbabilities(const float *probs, int count, long long firstFrame);
         void closeUtterance(long long endSample);
         std::vector<float> slice(long long from, long long to) const;

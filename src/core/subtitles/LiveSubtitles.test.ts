@@ -258,6 +258,27 @@ describe('LiveSubtitles', () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
 
+  it.live('stops when the speech model could not be loaded, but not when one line fails', () =>
+    Effect.gen(function* () {
+      const { client, emit, until } = yield* setup()
+
+      yield* client.saveSubtitleSettings({ ...defaultSubtitleSettings, presetId: 'preset-1' })
+      yield* client.startSubtitles()
+      yield* emit(SpeechEvent.Failed({ message: 'Loading the speech model: out of memory.' }))
+
+      const failed = yield* until((state) => state.status === 'failed')
+
+      expect(failed.message).toBe('Loading the speech model: out of memory.')
+
+      yield* client.startSubtitles()
+      yield* emit(SpeechEvent.Listening())
+      yield* emit(SpeechEvent.Failed({ message: 'Recognising speech: failed.' }))
+      yield* emit(SpeechEvent.Partial({ id: 1, text: 'まだ' }))
+
+      expect((yield* until((state) => state.partial === 'まだ')).status).toBe('listening')
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+
   it.live('says when recognition runs slowly, and stops saying it once it catches up', () =>
     Effect.gen(function* () {
       const { client, emit, until } = yield* setup()

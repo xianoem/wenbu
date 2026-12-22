@@ -358,7 +358,15 @@ export class LiveSubtitles extends Context.Service<
               Effect.andThen(fail(message)),
               Effect.andThen(endFromEvent),
             ),
-          Failed: ({ message }) => Effect.logWarning('Speech helper reported an error', message),
+          Failed: ({ message }) =>
+            Effect.gen(function* () {
+              yield* Effect.logWarning('Speech helper reported an error', message)
+
+              if ((yield* SubscriptionRef.get(state)).status === loadingModel) {
+                yield* fail(message)
+                yield* endFromEvent
+              }
+            }),
           Stopped: () =>
             Effect.flatMap(Ref.get(session.stopping), (stopping) =>
               stopping

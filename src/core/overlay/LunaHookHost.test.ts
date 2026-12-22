@@ -124,6 +124,20 @@ describe('LunaHookHost', () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   )
 
+  it.live('fails a command sent after the helper crashed instead of waiting forever', () =>
+    Effect.gen(function* () {
+      const { host } = yield* setup
+      const session = yield* host.start('plugins/luna-hook/v12')
+
+      yield* Effect.flip(session.attach(13))
+      yield* Stream.runCollect(session.events)
+
+      const error = yield* Effect.flip(session.attach(100)).pipe(Effect.timeout('2 seconds'))
+
+      expect(error.message).toBe('LunaHook stopped unexpectedly.')
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+
   it.live('tells the helper to quit when the session closes', () =>
     Effect.gen(function* () {
       const { host, commands } = yield* setup

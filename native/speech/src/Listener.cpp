@@ -142,13 +142,39 @@ namespace speech
             params.device = gpu;
         }
 
-        status = transcribe_model_load_file(utf8(options.modelPath).c_str(), &params, &model);
+        auto problem = openModel(params);
 
-        if (status == TRANSCRIBE_ERR_BACKEND && options.device != "cpu")
+        if (problem && gpu != nullptr)
         {
-            emit("{\"event\":\"log\",\"message\":\"The GPU could not load the model; using the CPU.\"}");
-            status = transcribe_model_load_file(utf8(options.modelPath).c_str(), &cpu, &model);
+            emit("{\"event\":\"log\",\"message\":" + quote("The GPU could not run the model; using the CPU. " + *problem) + "}");
+            problem = openModel(cpu);
         }
+
+        if (problem)
+            return problem;
+
+        struct transcribe_device_info info;
+        transcribe_device_info_init(&info);
+        transcribe_device_get_info(transcribe_model_device(model), &info);
+
+        const auto loadSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+
+        emit("{\"event\":\"model-loaded\",\"device\":" + quote(deviceName(info)) + ",\"type\":" + quote(deviceType(info)) + ",\"seconds\":" + number(loadSeconds) + "}");
+
+        recogniser = std::thread([this]()
+                                 { recognise(); });
+
+        return std::nullopt;
+    }
+
+    std::optional<std::string> Listener::openModel(const transcribe_model_load_params &params)
+    {
+        transcribe_session_free(session);
+        session = nullptr;
+        transcribe_model_free(model);
+        model = nullptr;
+
+        transcribe_status status = transcribe_model_load_file(utf8(options.modelPath).c_str(), &params, &model);
 
         if (status != TRANSCRIBE_OK)
             return statusText("Loading the speech model", status);
@@ -162,19 +188,11 @@ namespace speech
         for (const int warmSamples : {sampleRate, sampleRate * 6})
         {
             const std::vector<float> silence(static_cast<size_t>(warmSamples), 0.0f);
-            transcribe_run(session, silence.data(), warmSamples, nullptr);
+            status = transcribe_run(session, silence.data(), warmSamples, nullptr);
+
+            if (status == TRANSCRIBE_ERR_OOM || status == TRANSCRIBE_ERR_BACKEND)
+                return statusText("Preparing the speech model", status);
         }
-
-        struct transcribe_device_info info;
-        transcribe_device_info_init(&info);
-        transcribe_device_get_info(transcribe_model_device(model), &info);
-
-        const auto loadSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
-
-        emit("{\"event\":\"model-loaded\",\"device\":" + quote(deviceName(info)) + ",\"type\":" + quote(deviceType(info)) + ",\"seconds\":" + number(loadSeconds) + "}");
-
-        recogniser = std::thread([this]()
-                                 { recognise(); });
 
         return std::nullopt;
     }
