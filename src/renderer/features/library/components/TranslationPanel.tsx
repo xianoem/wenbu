@@ -17,6 +17,7 @@ import type {
   SpendLimit,
   StepId,
   StepStatus,
+  TranslationPace,
   TranslationRun,
   TranslationScope,
   TranslationSettings,
@@ -71,11 +72,13 @@ import {
   translationRunsAtom,
   translationSettingsAtom,
 } from '../library'
+import { costAt, estimateAt, paceOptions, waitingText } from '../translationPace'
 import { gameUpdateAtom } from '../../translation/translationLines'
 import { OutsideChangesNotice } from '../../translation/OutsideChangesNotice'
 import { UpdateNotice } from '../../translation/UpdateNotice'
 import { SpendMeter } from './SpendMeter'
 import { GameGlossaryRow } from './GameGlossaryRow'
+import { PacePicker } from './PacePicker'
 import { TranslateDialog } from './TranslateDialog'
 import { TranslationEstimate } from './TranslationEstimate'
 import { DialogueWrapRow } from '../../ingametext/DialogueWrapRow'
@@ -199,6 +202,16 @@ function RunProgress({ run }: { readonly run: TranslationRun }) {
       <span className={cn('text-[13px] font-medium', runLabels[run.status].className)}>
         {label}
       </span>
+    </div>
+  )
+}
+
+function WaitingLine({ title, detail }: { readonly title: string; readonly detail: string }) {
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1">
+      <CircleNotchIcon className="size-4 animate-spin text-muted-foreground" />
+      <span>{title}</span>
+      <span className="text-[13px] text-muted-foreground">{detail}</span>
     </div>
   )
 }
@@ -340,6 +353,7 @@ export function TranslationPanel({
   const [outsideChanges, setOutsideChanges] = useState<string | undefined>(undefined)
   const [space, setSpace] = useState<SpaceShortfall | undefined>(undefined)
   const [confirmingRemove, setConfirmingRemove] = useState(false)
+  const [chosenPace, setChosenPace] = useState<TranslationPace>('now')
   const [confirmingRun, setConfirmingRun] = useState(false)
   const [showingHistory, setShowingHistory] = useState(false)
   const review = useAtomSet(translationReviewAtom)
@@ -368,6 +382,7 @@ export function TranslationPanel({
       : latestRun
 
   const running = run?.status === 'running'
+  const waiting = run === undefined ? undefined : waitingText(run)
   const settings = AsyncResult.isSuccess(settingsResult) ? settingsResult.value : undefined
   const runs = AsyncResult.isSuccess(runsResult) ? runsResult.value : []
   const missing = AsyncResult.isSuccess(missingResult) ? missingResult.value : undefined
@@ -378,12 +393,29 @@ export function TranslationPanel({
       ? updateResult.value.value
       : undefined
 
-  const translate = async (scope: TranslationScope, spendLimit?: SpendLimit) => {
+  const offered =
+    !running && update?.active !== true && missing !== undefined && missing.lines > 0
+      ? missing
+      : undefined
+
+  const paces = offered === undefined ? [] : paceOptions(offered)
+  const pace = paces.some((option) => option.pace === chosenPace) ? chosenPace : 'now'
+
+  const translate = async (
+    scope: TranslationScope,
+    spendLimit?: SpendLimit,
+    startPace: TranslationPace = pace,
+  ) => {
     setConfirmingRun(false)
     setError(undefined)
 
     const exit = await start({
-      payload: { gameId: game.id, scope, ...(spendLimit === undefined ? {} : { spendLimit }) },
+      payload: {
+        gameId: game.id,
+        scope,
+        pace: startPace,
+        ...(spendLimit === undefined ? {} : { spendLimit }),
+      },
     })
 
     const shortfall = spaceErrorOf(exit)
@@ -404,10 +436,12 @@ export function TranslationPanel({
 
     const costly =
       settings.confirmAboveUsd !== undefined &&
-      (missing.costUsd?.high ?? 0) > settings.confirmAboveUsd
+      (costAt(missing, pace)?.high ?? 0) > settings.confirmAboveUsd
 
     return choice || costly
   }
+
+  const begin = () => (needsConfirming() ? setConfirmingRun(true) : void translate('missing'))
 
   const confirmRemove = async () => {
     setConfirmingRemove(false)
@@ -440,7 +474,11 @@ export function TranslationPanel({
         <p className="mt-3 text-muted-foreground">
           Wenbu keeps a copy of the original files, so the game can always go back.
         </p>
-      ) : (
+      ) : null}
+
+      {waiting === undefined ? null : <WaitingLine {...waiting} />}
+
+      {run === undefined || waiting !== undefined ? null : (
         <div className="mt-3 flex flex-col gap-4">
           <RunProgress run={run} />
           <Trace>
@@ -465,24 +503,22 @@ export function TranslationPanel({
           update={update}
           estimate={changed}
           disabled={settings?.presetId === ''}
-          onTranslate={() => void translate('changed', settings?.spendLimit)}
+          onTranslate={() => void translate('changed', settings?.spendLimit, 'now')}
         />
       ) : null}
 
-      <GameGlossaryRow
-        gameId={game.id}
-        title={game.title}
-        estimate={missing?.glossary}
-        disabled={running}
-      />
-
-      {!running &&
-      update?.active !== true &&
-      missing !== undefined &&
-      missing.lines > 0 &&
-      settings !== undefined ? (
-        <TranslationEstimate estimate={missing} settings={settings} />
+      {waiting === undefined ? (
+        <GameGlossaryRow
+          gameId={game.id}
+          title={game.title}
+          estimate={missing?.glossary}
+          disabled={running}
+        />
       ) : null}
+
+      {offered === undefined || settings === undefined ? null : (
+        <TranslationEstimate estimate={estimateAt(offered, pace)} settings={settings} />
+      )}
 
       {space === undefined ? null : (
         <NotEnoughSpaceNotice
@@ -521,12 +557,17 @@ export function TranslationPanel({
             variant={game.translation === 'original' ? 'default' : 'outline'}
             className="h-8 rounded-full px-4"
             disabled={settings?.presetId === ''}
-            onClick={() => (needsConfirming() ? setConfirmingRun(true) : void translate('missing'))}
+            onClick={begin}
           >
             {translateLabel(game, run, missing?.lines ?? 0)}
           </Button>
         )}
-        {settings === undefined ? null : <PresetPicker settings={settings} disabled={running} />}
+        {settings === undefined || waiting !== undefined ? null : (
+          <PresetPicker settings={settings} disabled={running} />
+        )}
+        {paces.length === 0 ? null : (
+          <PacePicker options={paces} pace={pace} onChange={setChosenPace} />
+        )}
         <span className="flex-1" />
         {!running && game.translation !== 'original' ? (
           <Button
@@ -567,9 +608,12 @@ export function TranslationPanel({
         <TranslateDialog
           title={game.title}
           settings={settings}
-          estimates={{ missing, changed }}
+          estimates={{
+            missing: estimateAt(missing, pace),
+            changed: estimateAt(changed, pace),
+          }}
           open
-          onOpenChange={setConfirmingRun}
+          onOpenChange={() => setConfirmingRun(false)}
           onStart={(scope, spendLimit) => void translate(scope, spendLimit)}
         />
       ) : null}

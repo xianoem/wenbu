@@ -87,42 +87,34 @@ const item = (index: number, src: string) => ({
 })
 
 describe('glossaryBatchPrompt', () => {
-  it.effect('sends the speaker and only the entries the batch needs', () =>
-    Effect.gen(function* () {
-      const found = material()
-      const requests = makeGlossaryRequests(glossary, speakerIndex(found, glossary))
+  it('sends the speaker and only the entries the batch needs', () => {
+    const found = material()
+    const requests = makeGlossaryRequests(glossary, speakerIndex(found, glossary))
 
-      const prompt = yield* glossaryBatchPrompt(
-        defaultTranslationSettings,
-        [item(1, '回復薬をちょうだい')],
-        requests,
-      )
+    const prompt = glossaryBatchPrompt(
+      defaultTranslationSettings,
+      [item(1, '回復薬をちょうだい')],
+      requests,
+    )
 
-      const parts = prompt.split('\n\n')
+    const parts = prompt.split('\n\n')
 
-      expect(parts.at(-2)).toBe(
-        '{"characters":[{"name":"リナ","english":"Lina","voice":"Bright, quick to apologise."}],"terms":[{"original":"回復薬","english":"Healing Draught"}]}',
-      )
+    expect(parts.at(-2)).toBe('リナ = Lina (Bright, quick to apologise.)\n回復薬 = Healing Draught')
 
-      expect(parts.at(-1)).toBe(
-        '{"1":{"text":"回復薬をちょうだい","context":"Map001.json -> Show Text","speaker":"Lina"}}',
-      )
+    expect(parts.at(-1)).toBe('1|Lina|回復薬をちょうだい')
 
-      expect(prompt).not.toContain('Kai')
-    }),
-  )
+    expect(prompt).not.toContain('Kai')
+  })
 
-  it.effect('sends today’s request when nothing in the batch is in the glossary', () =>
-    Effect.gen(function* () {
-      const found = material()
-      const requests = makeGlossaryRequests(glossary, speakerIndex(found, glossary))
-      const batch = [item(3, 'こんにちは')]
+  it('sends today’s request when nothing in the batch is in the glossary', () => {
+    const found = material()
+    const requests = makeGlossaryRequests(glossary, speakerIndex(found, glossary))
+    const batch = [item(3, 'こんにちは')]
 
-      expect(yield* glossaryBatchPrompt(defaultTranslationSettings, batch, requests)).toBe(
-        yield* batchPrompt(defaultTranslationSettings, batch),
-      )
-    }),
-  )
+    expect(glossaryBatchPrompt(defaultTranslationSettings, batch, requests)).toBe(
+      batchPrompt(defaultTranslationSettings, batch),
+    )
+  })
 })
 
 describe('preparationPrompt', () => {

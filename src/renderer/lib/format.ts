@@ -42,6 +42,11 @@ export const formatDay = (iso: string | undefined) => {
   return dateFormat.format(DateTime.toDate(DateTime.makeUnsafe(iso)))
 }
 
+const clockFormat = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })
+
+export const formatClock = (iso: string) =>
+  clockFormat.format(DateTime.toDate(DateTime.makeUnsafe(iso)))
+
 export const formatMoment = (iso: string) => {
   const minutes = Math.floor(millisSince(iso) / 60_000)
 

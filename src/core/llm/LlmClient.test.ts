@@ -137,6 +137,27 @@ describe('LlmClient', () => {
     }),
   )
 
+  it.effect('tells a reply that hit the output limit', () =>
+    Effect.gen(function* () {
+      const runtime = runtimeFor({ provider: 'deepseek', model: deepseek, reasoning: 'off' })
+      const [choice] = deepseekReply.choices
+      const cut = { ...deepseekReply, choices: [{ ...choice, finish_reason: 'length' }] }
+
+      const whole = yield* complete(
+        runtime,
+        capture(() => deepseekReply, []),
+      )
+
+      const short = yield* complete(
+        runtime,
+        capture(() => cut, []),
+      )
+
+      assert.isFalse(whole.truncated)
+      assert.isTrue(short.truncated)
+    }),
+  )
+
   it.effect('sends an OpenAI-compatible request and prices the usage', () =>
     Effect.gen(function* () {
       const requests: Array<{ readonly url: string; readonly body: Record<string, unknown> }> = []

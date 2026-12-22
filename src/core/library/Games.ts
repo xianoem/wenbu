@@ -221,6 +221,7 @@ export class Games extends Context.Service<
         yield* Effect.orDie(
           sql.withTransaction(
             Effect.gen(function* () {
+              yield* sql`DELETE FROM translation_waits WHERE game_id = ${id}`
               yield* sql`DELETE FROM translation_runs WHERE game_id = ${id}`
               yield* sql`DELETE FROM translation_lines WHERE game_id = ${id}`
               yield* sql`DELETE FROM game_file_hashes WHERE game_id = ${id}`

@@ -32,7 +32,7 @@ describe('translation options', () => {
 
   it('describes the speed values in words', () => {
     expect(modeSummary(modeValues.balanced)).toBe(
-      '64 requests at a time · 512-token batches · 120s timeout · 16 retry rounds',
+      '64 requests at a time · 2000-token batches · 240s timeout · 4 retry rounds',
     )
   })
 })

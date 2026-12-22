@@ -172,18 +172,6 @@ function CommonAdjustments({
             />
           </SettingRow>
         ))}
-        <SettingRow
-          label="Translate repeated text once"
-          description="The same line gets the same translation everywhere. Saves tokens."
-        >
-          <Switch
-            aria-label="Translate repeated text once"
-            checked={settings.reuseDuplicates}
-            onCheckedChange={(reuseDuplicates) =>
-              onChange((current) => ({ ...current, reuseDuplicates }))
-            }
-          />
-        </SettingRow>
       </div>
     </SettingsCard>
   )

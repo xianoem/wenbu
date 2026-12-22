@@ -11,8 +11,7 @@ import { TranslationError, type TranslationSettings } from '#contract/GameTransl
 import type { Game } from '#contract/Library'
 import type { ModelPrice } from '#contract/Llm'
 import type { TextEntry, TranslationItem } from '../rpgmaker/TextEntries'
-import { estimateTokens } from './Batches'
-import { costOf, estimateCost } from './CostEstimate'
+import { billedTokens, costOf, estimateCost } from './CostEstimate'
 import {
   collectMaterial,
   type GlossaryMaterial,
@@ -54,7 +53,8 @@ const preparationTimeout = 600
 
 export interface GlossaryRun {
   readonly items: ReadonlyArray<TranslationItem>
-  readonly promptOf: (batch: ReadonlyArray<TranslationItem>) => Effect.Effect<string>
+  readonly promptOf: (batch: ReadonlyArray<TranslationItem>) => string
+  readonly speakerOf: (entryId: string) => string | undefined
 }
 
 export interface PreparationUsage {
@@ -426,9 +426,11 @@ export const makeGameGlossary = Effect.fnUntraced(function* (shared: Translation
   ): GlossaryRun => {
     const index = speakerIndex(material, glossary)
     const requests = makeGlossaryRequests(glossary, index)
+    const speakerOf = (entryId: string) => index.resolve(entryId)?.label
 
     return {
-      items: splitBySpeaker(items, (entryId) => index.resolve(entryId)?.label),
+      items: splitBySpeaker(items, speakerOf),
+      speakerOf,
       promptOf: (batch) => glossaryBatchPrompt(settings, batch, requests),
     }
   }
@@ -462,8 +464,8 @@ export const makeGameGlossary = Effect.fnUntraced(function* (shared: Translation
       }),
     )
 
-    const inputTokens = estimateTokens(preparationSystem) + estimateTokens(prompt)
-    const outputTokens = estimateTokens(reply)
+    const inputTokens = billedTokens(preparationSystem) + billedTokens(prompt)
+    const outputTokens = billedTokens(reply)
 
     return {
       inputTokens,
@@ -522,7 +524,7 @@ export const makeGameGlossary = Effect.fnUntraced(function* (shared: Translation
     entries: ReadonlyArray<TextEntry>,
     items: ReadonlyArray<TranslationItem>,
     price: ModelPrice | undefined,
-    base: Effect.Success<ReturnType<typeof estimateCost>>,
+    base: ReturnType<typeof estimateCost>,
   ) {
     const stored = yield* read(game.id)
     const material = yield* materialOf(game)
@@ -530,7 +532,7 @@ export const makeGameGlossary = Effect.fnUntraced(function* (shared: Translation
 
     const glossary = prepared ? stored.entries : provisionalGlossary(material, entries)
     const run = runWith(settings, material, glossary, items)
-    const withGlossary = yield* estimateCost(settings, run.items, price, run.promptOf)
+    const withGlossary = estimateCost(settings, run.items, price, run.promptOf)
 
     const prepare = prepared
       ? { inputTokens: 0, outputTokens: 0, ...(price === undefined ? {} : { costUsd: 0 }) }
@@ -572,7 +574,7 @@ export const makeGameGlossary = Effect.fnUntraced(function* (shared: Translation
 
     const material = yield* materialOf(game)
 
-    return yield* runWith(settings, material, stored.entries, [item]).promptOf([item])
+    return runWith(settings, material, stored.entries, [item]).promptOf([item])
   })
 
   return {

@@ -2,12 +2,20 @@ import * as AnthropicClient from '@effect/ai-anthropic/AnthropicClient'
 import * as AnthropicLanguageModel from '@effect/ai-anthropic/AnthropicLanguageModel'
 import * as OpenAiClient from '@effect/ai-openai-compat/OpenAiClient'
 import * as OpenAiLanguageModel from '@effect/ai-openai-compat/OpenAiLanguageModel'
-import { Clock, Context, type Duration, Effect, Layer, Schema } from 'effect'
+import { Clock, Context, DateTime, type Duration, Effect, Layer, Schema } from 'effect'
 import { LanguageModel, type Prompt } from 'effect/ai'
 import { HttpClient } from 'effect/http'
-import type { LlmModel, LlmSettingsError, ModelPrice, UsageFeature } from '#contract/Llm'
+import {
+  defaultReasoning,
+  type LlmModel,
+  type LlmSettingsError,
+  type ModelPrice,
+  reasoningChoices,
+  type UsageFeature,
+} from '#contract/Llm'
 import { LlmStore, type PresetRuntime } from './LlmStore'
-import { apiRoot } from './Providers'
+import { peakEndsAt, priceAt } from './PeakPricing'
+import { apiRoot, batchPriceShares } from './Providers'
 import { type UsageRecord, UsageLog } from './UsageLog'
 
 export interface UsagePurpose {
@@ -29,6 +37,8 @@ export interface Completion {
   readonly text: string
   readonly usage: { readonly inputTokens: number; readonly outputTokens: number }
   readonly costUsd: number | undefined
+  /** The reply hit the output limit, so its end is missing. */
+  readonly truncated?: boolean
 }
 
 export interface PresetDescription {
@@ -36,7 +46,14 @@ export interface PresetDescription {
   readonly modelName: string
   readonly maxOutputTokens?: number
   readonly contextWindow?: number
+  /** What the model costs right now, so with DeepSeek's peak hours counted in. */
   readonly price?: ModelPrice
+  /** Set while the provider charges its peak price. */
+  readonly offPeak?: { readonly startsAt: DateTime.Utc; readonly price: ModelPrice }
+  /** The part of the price that is left when requests are sent as a batch. */
+  readonly batchPriceShare?: number
+  /** The model reasons before it answers, and the preset could turn that off. */
+  readonly thinking?: boolean
   readonly images?: boolean
 }
 
@@ -51,6 +68,7 @@ export interface PresetModel {
 
 export class LlmClientError extends Schema.TaggedError<LlmClientError>()('LlmClientError', {
   message: Schema.String,
+  retryable: Schema.optional(Schema.Boolean),
 }) {}
 
 const anthropicEfforts = ['low', 'medium', 'high'] as const
@@ -111,7 +129,7 @@ const reasoningEffort = (reasoning: string) => {
   return { reasoning_effort: reasoning }
 }
 
-const languageModelFor = (runtime: PresetRuntime) => {
+export const languageModelFor = (runtime: PresetRuntime) => {
   const { preset, connection, apiKey } = runtime
 
   if (connection.provider === 'anthropic') {
@@ -155,9 +173,25 @@ const toPrompt = (request: CompletionRequest): Prompt.RawInput => [
   },
 ]
 
-const costOf = (model: LlmModel | undefined, usage: Completion['usage'], cachedTokens: number) => {
-  const price = model?.price
+const thinksByDefault = ({ connection }: PresetRuntime) => connection.provider === 'deepseek'
 
+const thinksNeedlessly = (runtime: PresetRuntime) => {
+  const { preset, model } = runtime
+
+  if (model === undefined || !reasoningChoices(model).includes('off')) {
+    return false
+  }
+
+  return preset.reasoning === defaultReasoning
+    ? thinksByDefault(runtime)
+    : preset.reasoning !== 'off'
+}
+
+const costOf = (
+  price: ModelPrice | undefined,
+  usage: Completion['usage'],
+  cachedTokens: number,
+) => {
   if (price === undefined) {
     return undefined
   }
@@ -170,6 +204,70 @@ const costOf = (model: LlmModel | undefined, usage: Completion['usage'], cachedT
     1_000_000
   )
 }
+
+export const makeSpend = (
+  record: ((usage: UsageRecord) => Effect.Effect<void>) | undefined,
+  priceShare = 1,
+) =>
+  Effect.fnUntraced(function* (
+    runtime: PresetRuntime,
+    purpose: UsagePurpose,
+    usage: Completion['usage'],
+    cachedTokens: number,
+  ) {
+    const listed = runtime.model?.price
+    const now = yield* DateTime.now
+
+    const price =
+      listed === undefined ? undefined : priceAt(runtime.connection.provider, listed, now)
+
+    const full = costOf(price, usage, cachedTokens)
+    const costUsd = full === undefined ? undefined : full * priceShare
+
+    if (record !== undefined) {
+      yield* record({
+        feature: purpose.feature,
+        gameId: purpose.gameId,
+        presetId: runtime.preset.id,
+        presetName: runtime.preset.name,
+        modelId: runtime.preset.modelId,
+        inputTokens: usage.inputTokens,
+        cachedTokens,
+        outputTokens: usage.outputTokens,
+        costUsd,
+      })
+    }
+
+    return costUsd
+  })
+
+/** Sends one request through the given HTTP client and reads what the model answered. */
+export const generate = (
+  runtime: PresetRuntime,
+  request: CompletionRequest,
+  http: HttpClient.HttpClient,
+) =>
+  LanguageModel.generateText({ prompt: toPrompt(request) }).pipe(
+    Effect.provide(languageModelFor(runtime)),
+    Effect.provideService(HttpClient.HttpClient, http),
+    Effect.map((response) => ({
+      text: response.text.trim(),
+      usage: {
+        inputTokens: response.usage.inputTokens.total ?? 0,
+        outputTokens: response.usage.outputTokens.total ?? 0,
+      },
+      cachedTokens: response.usage.inputTokens.cacheRead ?? 0,
+      truncated: response.finishReason === 'length',
+    })),
+    Effect.mapError(
+      (error) => new LlmClientError({ message: error.message, retryable: error.isRetryable }),
+    ),
+  )
+
+export const emptyReply = (runtime: PresetRuntime) =>
+  new LlmClientError({
+    message: `${runtime.model?.name ?? runtime.preset.modelId} returned no text. If it is a reasoning model, lower the reasoning level or raise the output limit.`,
+  })
 
 export class LlmClient extends Context.Service<
   LlmClient,
@@ -191,30 +289,7 @@ export class LlmClient extends Context.Service<
   }) {
     const http = yield* HttpClient.HttpClient
 
-    const spend = Effect.fnUntraced(function* (
-      runtime: PresetRuntime,
-      purpose: UsagePurpose,
-      usage: Completion['usage'],
-      cachedTokens: number,
-    ) {
-      const costUsd = costOf(runtime.model, usage, cachedTokens)
-
-      if (options.record !== undefined) {
-        yield* options.record({
-          feature: purpose.feature,
-          gameId: purpose.gameId,
-          presetId: runtime.preset.id,
-          presetName: runtime.preset.name,
-          modelId: runtime.preset.modelId,
-          inputTokens: usage.inputTokens,
-          cachedTokens,
-          outputTokens: usage.outputTokens,
-          costUsd,
-        })
-      }
-
-      return costUsd
-    })
+    const spend = makeSpend(options.record)
 
     const complete = Effect.fn('LlmClient.complete')(function* (request: CompletionRequest) {
       const runtime = yield* options.presetRuntime(request.presetId)
@@ -229,10 +304,7 @@ export class LlmClient extends Context.Service<
 
       const elapsed = Effect.map(Clock.currentTimeMillis, (now) => now - startedAt)
 
-      const response = yield* LanguageModel.generateText({ prompt: toPrompt(request) }).pipe(
-        Effect.provide(languageModelFor(runtime)),
-        Effect.provideService(HttpClient.HttpClient, http),
-        Effect.mapError((error) => new LlmClientError({ message: error.message })),
+      const { text, usage, cachedTokens, truncated } = yield* generate(runtime, request, http).pipe(
         Effect.timeoutOrElse({
           duration: timeout,
           orElse: () =>
@@ -247,17 +319,10 @@ export class LlmClient extends Context.Service<
         ),
       )
 
-      const text = response.text.trim()
+      const costUsd = yield* spend(runtime, request, usage, cachedTokens)
 
       if (text === '') {
-        return yield* new LlmClientError({
-          message: `${modelName} returned no text. If it is a reasoning model, lower the reasoning level or raise the output limit.`,
-        })
-      }
-
-      const usage = {
-        inputTokens: response.usage.inputTokens.total ?? 0,
-        outputTokens: response.usage.outputTokens.total ?? 0,
+        return yield* emptyReply(runtime)
       }
 
       yield* Effect.logDebug('LLM request finished').pipe(
@@ -268,24 +333,29 @@ export class LlmClient extends Context.Service<
         yield* options.markVerified(runtime.connection.id)
       }
 
-      return {
-        text,
-        usage,
-        costUsd: yield* spend(runtime, request, usage, response.usage.inputTokens.cacheRead ?? 0),
-      }
+      return { text, usage, truncated, costUsd }
     })
 
     const describe = Effect.fn('LlmClient.describe')(function* (presetId: string) {
       const runtime = yield* options.presetRuntime(presetId)
 
-      const { model } = runtime
+      const { model, connection } = runtime
+      const now = yield* DateTime.now
+      const price = model?.price
+      const peakEnd = peakEndsAt(connection.provider, now)
+      const batchPriceShare = batchPriceShares[connection.provider]
 
       return {
         presetName: runtime.preset.name,
         modelName: model?.name ?? runtime.preset.modelId,
         maxOutputTokens: runtime.preset.maxOutputTokens,
         ...(model === undefined ? {} : { contextWindow: model.contextWindow }),
-        ...(model?.price === undefined ? {} : { price: model.price }),
+        ...(price === undefined ? {} : { price: priceAt(connection.provider, price, now) }),
+        ...(price === undefined || peakEnd === undefined
+          ? {}
+          : { offPeak: { startsAt: peakEnd, price } }),
+        ...(batchPriceShare === undefined ? {} : { batchPriceShare }),
+        thinking: thinksNeedlessly(runtime),
         images: model?.inputModalities.includes('image') ?? false,
       } satisfies PresetDescription
     })

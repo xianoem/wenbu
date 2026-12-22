@@ -66,6 +66,7 @@ import { LiveControls, LiveControlsRpcLive } from './livecontrols/LiveControls'
 import { RgssBridge } from './livecontrols/RgssRuntime'
 import { ConnectionVerifier } from './llm/ConnectionVerifier'
 import { Credentials } from './llm/Credentials'
+import { LlmBatches } from './llm/LlmBatches'
 import { LlmClient } from './llm/LlmClient'
 import { LlmRpcLive, LlmStore } from './llm/LlmStore'
 import { ModelCatalog } from './llm/ModelCatalog'
@@ -152,7 +153,7 @@ const DatabaseLive = Layer.unwrap(
   }),
 )
 
-const LlmLive = Layer.mergeAll(LlmRpcLive, LlmClient.layer).pipe(
+const LlmLive = Layer.mergeAll(LlmRpcLive, LlmClient.layer, LlmBatches.layer).pipe(
   Layer.provideMerge(UsageLog.layer),
   Layer.provideMerge(LlmStore.layer),
   Layer.provideMerge(PresetReferences.layer),

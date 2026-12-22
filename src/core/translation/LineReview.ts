@@ -7,11 +7,16 @@ import {
 } from '#contract/GameTranslation'
 import type { Game } from '#contract/Library'
 import { characterBudget, type Fit, fitOf } from '#contract/TextFit'
-import { promptTextOf } from '../rpgmaker/ControlCodes'
 import type { TranslationItem } from '../rpgmaker/TextEntries'
-import { batchPrompt, parseReply, systemPrompt } from './Batches'
+import {
+  batchPrompt,
+  lineBreakRule,
+  numberedLines,
+  parseNumberedReply,
+  systemPrompt,
+} from './Batches'
 import type { GameGlossaryFlow } from './GameGlossaryFlow'
-import { encodeJson, failed, readableError, type TranslationShared } from './TranslationShared'
+import { failed, readableError, type TranslationShared } from './TranslationShared'
 
 const everyLine = 1_000_000_000
 
@@ -32,26 +37,16 @@ const shortenLimits = (fit: Fit | undefined) => {
   return `at most about ${characterBudget(fit)} characters a line${lineLimit}`
 }
 
-const shortenPrompt = Effect.fnUntraced(function* (
+const shortenPrompt = (
   targetLanguage: string,
   fit: Fit | undefined,
   batch: ReadonlyArray<TranslationItem>,
-) {
-  const limits = shortenLimits(fit)
-
-  const items = Object.fromEntries(
-    batch.map((item, index) => [
-      String(index + 1),
-      { text: promptTextOf(item.src), context: item.context },
-    ]),
-  )
-
-  return [
-    `Shorten this ${targetLanguage} game text to ${limits}, so it fits its window in the game. Keep its meaning, its control codes (like \\C[2], \\N[1] or \\cself[8]) and placeholders (like %1).`,
-    'Return only a JSON object whose keys are the given numbers and whose values are the shortened strings.',
-    yield* Effect.orDie(encodeJson(items)),
+) =>
+  [
+    `Shorten this ${targetLanguage} game text to ${shortenLimits(fit)}, so it fits its window in the game. Keep its meaning, its control codes (like \\C[2], \\N[1] or \\cself[8]) and placeholders (like %1).`,
+    `Each line is number|tag|text. Reply with one line for each number, written as number|shortened text, and nothing else. ${lineBreakRule}`,
+    numberedLines(batch),
   ].join('\n\n')
-})
 
 const unlocked = (line: TranslationLine, action: string) =>
   line.locked
@@ -114,9 +109,7 @@ export const makeLineReview = (shared: TranslationShared, glossary: GameGlossary
       })
       .pipe(Effect.mapError((error) => failed(readableError(error.message))))
 
-    return yield* parseReply(completion.text, batch, settings).pipe(
-      Effect.mapError(() => failed('The reply was not the JSON Wenbu asked for.')),
-    )
+    return parseNumberedReply(completion, batch, settings)
   })
 
   const askForLine = Effect.fnUntraced(function* (
@@ -166,7 +159,7 @@ export const makeLineReview = (shared: TranslationShared, glossary: GameGlossary
     return yield* askForLine(
       gameId,
       item,
-      (settings) => shortenPrompt(settings.targetLanguage, fit, [item]),
+      (settings) => Effect.succeed(shortenPrompt(settings.targetLanguage, fit, [item])),
       'The model gave no shorter translation. Try again.',
     )
   })
@@ -181,8 +174,12 @@ export const makeLineReview = (shared: TranslationShared, glossary: GameGlossary
     fit: Fit | undefined,
     batch: ReadonlyArray<TranslationItem>,
   ) {
-    const prompt = yield* shortenPrompt(settings.targetLanguage, fit, batch)
+    const prompt = shortenPrompt(settings.targetLanguage, fit, batch)
     const found = yield* ask(gameId, settings, prompt, batch)
+
+    if (found.size === 0) {
+      return yield* failed('The reply had none of the lines Wenbu asked for.')
+    }
 
     for (const [entryId, text] of found) {
       yield* lines.saveModelTranslation(gameId, entryId, text)
@@ -300,8 +297,9 @@ export const makeLineReview = (shared: TranslationShared, glossary: GameGlossary
       gameId,
       item,
       (settings) =>
-        Effect.flatMap(glossary.linePrompt(game, settings, item), (prompt) =>
-          prompt === undefined ? batchPrompt(settings, [item]) : Effect.succeed(prompt),
+        Effect.map(
+          glossary.linePrompt(game, settings, item),
+          (prompt) => prompt ?? batchPrompt(settings, [item]),
         ),
       'The model gave no translation for this line. Try again.',
     )

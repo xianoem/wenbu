@@ -860,6 +860,19 @@ const migrations = SqliteMigrator.fromRecord({
     yield* sql`ALTER TABLE games ADD COLUMN text_window TEXT`
   }),
   '0033_requeue_broken_formatting': requeueBrokenFormatting,
+  // 34 is taken in databases that ran an unreleased build, where a new 34 would be skipped.
+  '0035_translation_waits': Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient
+
+    yield* sql`
+      CREATE TABLE translation_waits (
+        run_id TEXT PRIMARY KEY,
+        game_id TEXT NOT NULL REFERENCES games(id),
+        settings TEXT NOT NULL,
+        batch TEXT
+      )
+    `
+  }),
 })
 
 export const layer = (filename: string) =>

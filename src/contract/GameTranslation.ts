@@ -63,7 +63,6 @@ export const TranslationSettings = Schema.Struct({
     skipCodeLike: Schema.Boolean,
     includeLatinText: Schema.Boolean,
   }),
-  reuseDuplicates: Schema.Boolean,
   spendLimit: Schema.optional(SpendLimit),
   confirmAboveUsd: Schema.optional(Schema.Finite),
   formatting: Schema.Struct({
@@ -83,9 +82,9 @@ export type ModeValues = Pick<
 >
 
 export const modeValues: Record<Exclude<TranslationMode, 'custom'>, ModeValues> = {
-  stable: { workers: 12, chunkTokens: 384, timeoutSeconds: 180, retryRounds: 16 },
-  balanced: { workers: 64, chunkTokens: 512, timeoutSeconds: 120, retryRounds: 16 },
-  fast: { workers: 112, chunkTokens: 768, timeoutSeconds: 120, retryRounds: 8 },
+  stable: { workers: 12, chunkTokens: 1000, timeoutSeconds: 300, retryRounds: 4 },
+  balanced: { workers: 64, chunkTokens: 2000, timeoutSeconds: 240, retryRounds: 4 },
+  fast: { workers: 112, chunkTokens: 3000, timeoutSeconds: 240, retryRounds: 4 },
 }
 
 /** Everything except battle events and map list names, which some games use as labels. */
@@ -126,7 +125,6 @@ export const defaultTranslationSettings: TranslationSettings = {
     skipCodeLike: true,
     includeLatinText: true,
   },
-  reuseDuplicates: false,
   formatting: {
     preserveControlCodes: true,
     preservePlaceholders: true,
@@ -183,6 +181,11 @@ export const TranslationScope = Schema.Literals(['missing', 'changed'])
 
 export type TranslationScope = typeof TranslationScope.Type
 
+/** When a run asks the model: right away, once peak prices end, or as a half-price batch. */
+export const TranslationPace = Schema.Literals(['now', 'off-peak', 'batch'])
+
+export type TranslationPace = typeof TranslationPace.Type
+
 export const RunUsage = Schema.Struct({
   inputTokens: Schema.Int,
   outputTokens: Schema.Int,
@@ -191,14 +194,22 @@ export const RunUsage = Schema.Struct({
 
 export type RunUsage = typeof RunUsage.Type
 
+const CostRange = Schema.Struct({ low: Schema.Finite, high: Schema.Finite })
+
 export const TranslationEstimate = Schema.Struct({
   scope: TranslationScope,
   lines: Schema.Int,
   batches: Schema.Int,
   inputTokens: Schema.Int,
   outputTokens: Schema.Int,
-  costUsd: Schema.optional(Schema.Struct({ low: Schema.Finite, high: Schema.Finite })),
+  costUsd: Schema.optional(CostRange),
   price: Schema.optional(ModelPrice),
+  /** Set while the provider charges its peak price. */
+  offPeak: Schema.optional(Schema.Struct({ startsAt: Schema.String, costUsd: CostRange })),
+  /** Set when the provider takes batches. */
+  batch: Schema.optional(Schema.Struct({ costUsd: Schema.optional(CostRange) })),
+  /** The preset lets the model reason first, which this estimate doesn't count. */
+  thinking: Schema.optional(Schema.Boolean),
   glossary: Schema.optional(GlossaryEstimate),
 })
 
@@ -213,6 +224,11 @@ export class TranslationRun extends Schema.Class<TranslationRun>('TranslationRun
   presetName: Schema.String,
   targetLanguage: Schema.String,
   scope: Schema.optional(TranslationScope),
+  pace: Schema.optional(TranslationPace),
+  /** Set while the run waits for cheaper hours. */
+  startsAt: Schema.optional(Schema.String),
+  /** Set while the run waits for the provider to answer its batch. */
+  batch: Schema.optional(Schema.Struct({ answered: Schema.Int, requests: Schema.Int })),
   lines: Schema.Struct({ total: Schema.Int, translated: Schema.Int, written: Schema.Int }),
   usage: RunUsage,
   spendLimit: Schema.optional(SpendLimit),
@@ -423,6 +439,7 @@ export class GameTranslationRpc extends RpcGroup.make(
     payload: {
       ...ByGame,
       scope: Schema.optional(TranslationScope),
+      pace: Schema.optional(TranslationPace),
       spendLimit: Schema.optional(SpendLimit),
     },
     error: Schema.Union([TranslationError, NotEnoughSpace]),

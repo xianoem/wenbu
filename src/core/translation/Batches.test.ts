@@ -1,63 +1,110 @@
 import { describe, expect, it } from '@effect/vitest'
-import { Effect } from 'effect'
 import { defaultTranslationSettings } from '#contract/GameTranslation'
-import { batchPrompt, keepsFormatting, parseReply, systemPrompt } from './Batches'
+import { batchPrompt, keepsFormatting, parseNumberedReply, systemPrompt } from './Batches'
+
+const settings = defaultTranslationSettings
+
+const item = (id: string, src: string, context = 'Map001.json -> Show Text') => ({
+  id,
+  src,
+  context,
+  entryIds: [id],
+})
+
+const read = (text: string, batch: ReadonlyArray<ReturnType<typeof item>>, truncated = false) =>
+  Object.fromEntries(parseNumberedReply({ text, truncated }, batch, settings))
 
 describe('batchPrompt', () => {
-  it.effect('sends the same request text as before the game glossary', () =>
-    Effect.gen(function* () {
-      const prompt = yield* batchPrompt(defaultTranslationSettings, [
-        { id: 'a', src: 'リナ「行こう」', context: 'Map001.json -> Show Text', entryIds: ['a'] },
-        { id: 'b', src: '回復薬', context: 'Items.json -> [1].name', entryIds: ['b'] },
-      ])
+  it('sends numbered lines with a short tag instead of the place in the files', () => {
+    const prompt = batchPrompt(settings, [
+      item('a', 'リナ「行こう」\n「早く！」'),
+      item('b', '回復薬', 'Items.json -> [1].name'),
+    ])
 
-      expect(systemPrompt).toBe('You are a careful game localization assistant.')
+    expect(systemPrompt).toBe('You are a careful game localization assistant.')
 
-      expect(prompt).toBe(
-        [
-          'Detect the language of the game text, then translate it into English.',
-          'Return only a JSON object whose keys are the given numbers and whose values are the translated strings.',
-          'Keep control codes (like \\C[2], \\N[1] or \\cself[8]), placeholders (like %1) and line breaks.',
-          '{"1":{"text":"リナ「行こう」","context":"Map001.json -> Show Text"},"2":{"text":"回復薬","context":"Items.json -> [1].name"}}',
-        ].join('\n\n'),
-      )
-    }),
-  )
+    expect(prompt).toBe(
+      [
+        'Detect the language of the game text, then translate it into English.',
+        'Each line is number|tag|text, in the order of the game. The tag says who speaks or what the text is, and is empty when that is not known.',
+        'Reply with one line for each number, written as number|translation, and nothing else.',
+        'Keep control codes (like \\C[2], \\N[1], \\cself[8] or the \\n<> around a name), placeholders (like %1) and line breaks. ⏎ is a line break inside a text.',
+        '1||リナ「行こう」⏎「早く！」\n2|item name|回復薬',
+      ].join('\n\n'),
+    )
+  })
 
-  it.effect('lets the model detect the source language and names the chosen target', () =>
-    Effect.gen(function* () {
-      const prompt = yield* batchPrompt(
-        { ...defaultTranslationSettings, targetLanguage: 'Brazilian Portuguese' },
-        [{ id: 'a', src: 'こんにちは', context: 'Show Text', entryIds: ['a'] }],
-      )
+  it('lets the model detect the source language and names the chosen target', () => {
+    const prompt = batchPrompt({ ...settings, targetLanguage: 'Brazilian Portuguese' }, [
+      item('a', 'こんにちは'),
+    ])
 
-      expect(prompt).toContain(
-        'Detect the language of the game text, then translate it into Brazilian Portuguese.',
-      )
+    expect(prompt).toContain(
+      'Detect the language of the game text, then translate it into Brazilian Portuguese.',
+    )
+  })
 
-      expect(prompt).toContain('{"1":{"text":"こんにちは","context":"Show Text"}}')
-    }),
-  )
+  it('leaves the codes at the edges of a line out and puts them back', () => {
+    const line = item('a', '\\AA[1]\\F1[k1]おはよう。\\FH[OFF]')
 
-  it.effect('leaves the codes at the edges of a line out and puts them back', () =>
-    Effect.gen(function* () {
-      const item = {
-        id: 'a',
-        src: '\\AA[1]\\F1[k1]おはよう。\\FH[OFF]',
-        context: 'Show Text',
-        entryIds: ['a'],
-      }
+    expect(batchPrompt(settings, [line])).toMatch(/\n1\|\|おはよう。$/)
+    expect(read('1|Morning.', [line])).toEqual({ a: '\\AA[1]\\F1[k1]Morning.\\FH[OFF]' })
+  })
+})
 
-      const prompt = yield* batchPrompt(defaultTranslationSettings, [item])
-      const found = yield* parseReply('{"1":"Morning."}', [item], defaultTranslationSettings)
+describe('parseNumberedReply', () => {
+  const batch = [item('a', 'はい'), item('b', '一行目\n二行目'), item('c', 'いいえ')]
 
-      expect(prompt).toContain('{"1":{"text":"おはよう。","context":"Show Text"}}')
-      expect(found.get('a')).toBe('\\AA[1]\\F1[k1]Morning.\\FH[OFF]')
-    }),
-  )
+  it('reads translations by number, ignoring anything around them', () => {
+    expect(read('Sure!\n```\n1|Yes | sir\n2|One⏎Two\n3| No\n4|Extra\n```', batch)).toEqual({
+      a: 'Yes | sir',
+      b: 'One\nTwo',
+      c: 'No',
+    })
+  })
 
+  it('accepts a real line break only where the source has one', () => {
+    expect(read('1|Yes\nstray\n2|One\nTwo\n3|No', batch)).toEqual({
+      a: 'Yes',
+      b: 'One\nTwo',
+      c: 'No',
+    })
+  })
+
+  it('keeps every finished line of a reply that was cut off', () => {
+    expect(read('1|Yes\n2|One⏎Tw', batch, true)).toEqual({ a: 'Yes' })
+  })
+
+  it('leaves out lines the model skipped or did not translate', () => {
+    expect(read('1|はい\n2|\n3|No', batch)).toEqual({ c: 'No' })
+    expect(read('I cannot help with that.', batch)).toEqual({})
+  })
+
+  it('drops a tag the model repeated', () => {
+    const choice = item('a', 'はい', 'Map001.json -> events[1] -> Show Choices[0]')
+
+    expect(read('1|choice|Yes', [choice])).toEqual({ a: 'Yes' })
+    expect(read('1||Yes', [batch[0]!])).toEqual({ a: 'Yes' })
+  })
+
+  it('keeps the space after a name the game fills in', () => {
+    expect(read('1| cast Fire!', [item('a', '\\N[3]は火を唱えた！')])).toEqual({
+      a: '\\N[3] cast Fire!',
+    })
+
+    expect(read('1| Morning.', [item('a', '\\F[m1h]おはよう。')])).toEqual({
+      a: '\\F[m1h]Morning.',
+    })
+  })
+
+  it('keeps Windows line breaks and leading spaces of the source', () => {
+    expect(read('1| 　One⏎Two', [item('a', '　一\r\n二')])).toEqual({ a: ' 　One\r\nTwo' })
+  })
+})
+
+describe('keepsFormatting', () => {
   it('tells a reply that lost a control code or placeholder', () => {
-    const formatting = defaultTranslationSettings.formatting
+    const { formatting } = settings
 
     expect(keepsFormatting('\\C[16]色\\c[0]です', 'Color', formatting)).toBe(false)
     expect(keepsFormatting('%1を手に入れた', 'Got it', formatting)).toBe(false)
@@ -65,7 +112,19 @@ describe('batchPrompt', () => {
     expect(keepsFormatting('一行目\n二行目', 'One line', formatting)).toBe(true)
   })
 
-  it('translates into English unless told otherwise', () => {
-    expect(defaultTranslationSettings.targetLanguage).toBe('English')
+  it('tells a reply that broke a name tag or a size code', () => {
+    const { formatting } = settings
+
+    expect(keepsFormatting('\\n<音声>「はい」', '\\nVoice: "Yes"', formatting)).toBe(false)
+    expect(keepsFormatting('\\n<音声>「はい」', '\\n<Voice "Yes"', formatting)).toBe(false)
+    expect(keepsFormatting('\\n<音声>「はい」', '\\n<Voice>"Yes"', formatting)).toBe(true)
+    expect(keepsFormatting('\\n<\\v[2]>\\}「好き」', '\\n<\\v[2]>} "Love"', formatting)).toBe(false)
+    expect(keepsFormatting('\\}「好き」', '\\}"Love"', formatting)).toBe(true)
+  })
+
+  it('accepts anything when broken formatting is allowed', () => {
+    const formatting = { ...settings.formatting, rejectBrokenFormatting: false }
+
+    expect(keepsFormatting('\\n<音声>「はい」', 'Voice: "Yes"', formatting)).toBe(true)
   })
 })

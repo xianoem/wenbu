@@ -18,7 +18,7 @@ export function DetailHeader({
   readonly onEdit: (() => void) | undefined
 }) {
   return (
-    <div className="flex items-center gap-3.5">
+    <div className="flex min-w-0 items-center gap-3.5">
       <span
         aria-hidden
         className="flex size-11 shrink-0 items-center justify-center rounded-[14px] bg-muted text-lg font-semibold"
@@ -27,7 +27,7 @@ export function DetailHeader({
       </span>
       <div className="min-w-0 flex-1">
         <DialogTitle className="truncate text-lg leading-tight font-semibold">{title}</DialogTitle>
-        <DialogDescription className="mt-0.5 truncate text-[13px]">{subtitle}</DialogDescription>
+        <DialogDescription className="mt-0.5 text-[13px] break-words">{subtitle}</DialogDescription>
       </div>
       {onEdit === undefined ? null : (
         <Button variant="outline" className="h-9 gap-1.5 rounded-full px-4" onClick={onEdit}>

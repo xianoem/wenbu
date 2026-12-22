@@ -13,3 +13,9 @@ export const apiRoot = (provider: LlmProvider, apiUrl: string | undefined) => {
 
   return url?.trim().replace(/\/+$/, '')
 }
+
+/** Providers whose batches Wenbu can use, and the part of the normal price they charge. */
+export const batchPriceShares: Partial<Record<LlmProvider, number>> = {
+  openai: 0.5,
+  anthropic: 0.5,
+}

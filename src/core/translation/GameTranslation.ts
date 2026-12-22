@@ -12,6 +12,9 @@ export const GameTranslationLive = GameTranslationRpc.toLayer(
     const shared = yield* makeTranslationShared
     const glossary = yield* makeGameGlossary(shared)
     const runs = yield* makeTranslationRuns(shared, glossary)
+
+    yield* runs.resumeWaiting
+
     const review = makeLineReview(shared, glossary)
     const updates = yield* makeGameUpdateFlow(shared)
     const exportTranslation = makeExportTranslation(shared)
@@ -19,8 +22,8 @@ export const GameTranslationLive = GameTranslationRpc.toLayer(
     return GameTranslationRpc.of({
       getTranslationSettings: () => shared.getSettings,
       saveTranslationSettings: (settings) => runs.saveSettings(settings),
-      startTranslation: ({ gameId, scope, spendLimit }) =>
-        runs.start(gameId, scope ?? 'missing', spendLimit),
+      startTranslation: ({ gameId, scope, pace, spendLimit }) =>
+        runs.start(gameId, scope ?? 'missing', pace ?? 'now', spendLimit),
       estimateTranslation: ({ gameId, scope }) => runs.estimate(gameId, scope ?? 'missing'),
       setRunSpendLimit: ({ gameId, limit }) => runs.setRunSpendLimit(gameId, limit),
       listTranslationLines: (request) => review.listLines(request),

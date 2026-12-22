@@ -1,23 +1,40 @@
-import { Cause, Effect, Exit, FiberMap, Option, Schema, Stream, SubscriptionRef } from 'effect'
+import {
+  Cause,
+  DateTime,
+  Duration,
+  Effect,
+  Exit,
+  FiberMap,
+  Option,
+  Schedule,
+  Schema,
+  Stream,
+  Struct,
+  SubscriptionRef,
+} from 'effect'
 import { SqlSchema } from 'effect/sql'
 import { OpenGame } from '#contract/Background'
 import { NoticeOpen } from '#contract/CoreMessages'
 import {
-  modeValues,
+  type LineOrigin,
   type RunStatus,
   type SpendLimit,
   glossaryStepIds,
   type StepId,
   stepIds,
   TranslationError,
+  type TranslationPace,
   TranslationRun,
   type TranslationScope,
   type TranslationSettings,
   type TranslationStep,
+  type WriteSkip,
 } from '#contract/GameTranslation'
 import { type Game, isTranslatable } from '#contract/Library'
 import type { ModelPrice } from '#contract/Llm'
 import { Background, type Notice } from '../background/Background'
+import { LlmBatches } from '../llm/LlmBatches'
+import { type Completion, LlmClientError, type PresetDescription } from '../llm/LlmClient'
 import type { ApplySkipReason } from '../rpgmaker/ApplyTranslations'
 import { textProfile } from '../rpgmaker/TextProfile'
 import {
@@ -26,9 +43,17 @@ import {
   type TextEntry,
   type TranslationItem,
 } from '../rpgmaker/TextEntries'
-import { batchesOf, batchPrompt, keepsFormatting, parseReply, systemPrompt } from './Batches'
+import {
+  batchesOf,
+  batchPrompt,
+  hasNumberedLines,
+  keepsFormatting,
+  parseNumberedReply,
+  systemPrompt,
+} from './Batches'
 import { batchTokens, costOf, estimateCost, type PromptOf } from './CostEstimate'
 import type { GameGlossaryFlow, PreparationUsage } from './GameGlossaryFlow'
+import { type FinishedLine, reuseFinished } from './ReuseTranslations'
 import { diffSources, pendingOf } from './SourceDiff'
 import { makeLedger, type Spend, type SpendLedger } from './SpendLimit'
 import { appliedTranslations } from './TranslationLines'
@@ -38,7 +63,9 @@ import {
   failed,
   readableError,
   type TranslationShared,
+  withModeValues,
 } from './TranslationShared'
+import { makeWaitingRuns, type SentBatch } from './WaitingRuns'
 
 const RunRow = Schema.Struct({ run: Schema.fromJsonString(TranslationRun) })
 
@@ -104,19 +131,78 @@ const sanitize = (settings: TranslationSettings) => {
     )
   }
 
-  return Effect.succeed({
-    ...settings,
-    targetLanguage,
-    presetId: settings.presetId.trim(),
-    ...(settings.mode === 'custom' ? {} : modeValues[settings.mode]),
-  })
+  return Effect.succeed(
+    withModeValues({ ...settings, targetLanguage, presetId: settings.presetId.trim() }),
+  )
 }
+
+/** A translation can be longer than its source, so a batch takes at most half the reply limit. */
+const fitBatches = (settings: TranslationSettings, maxOutputTokens: number | undefined) => ({
+  ...settings,
+  chunkTokens: Math.min(
+    settings.chunkTokens,
+    Math.floor((maxOutputTokens ?? Number.POSITIVE_INFINITY) / 2),
+  ),
+})
+
+const batchShrink = 4
+
+const isRequestError = Schema.is(LlmClientError)
+
+/** How a run reaches the model when it doesn't simply send its requests now. */
+interface RunPlan {
+  readonly runId: string
+  readonly startsAt?: DateTime.Utc | undefined
+  readonly batchPriceShare?: number | undefined
+  readonly sent?: SentBatch | undefined
+}
+
+const scaled = (range: { readonly low: number; readonly high: number }, factor: number) => ({
+  low: range.low * factor,
+  high: range.high * factor,
+})
+
+const checkEvery = Duration.minutes(1)
+
+const requestRetries = Schedule.exponential('1 second').pipe(Schedule.jittered)
+
+interface StoredTranslation {
+  readonly entryId: string
+  readonly sourceText: string
+  readonly context: string
+  readonly translatedText?: string | undefined
+  readonly origin: LineOrigin
+  readonly locked: boolean
+  readonly writeSkipped?: WriteSkip | undefined
+}
+
+const finishedLines = (lines: ReadonlyArray<StoredTranslation>): ReadonlyArray<FinishedLine> =>
+  lines.flatMap((line) =>
+    line.translatedText === undefined || line.writeSkipped !== undefined
+      ? []
+      : [
+          {
+            entryId: line.entryId,
+            src: line.sourceText,
+            context: line.context,
+            text: line.translatedText,
+            edited: line.origin !== 'model' || line.locked,
+          },
+        ],
+  )
 
 const withStep = (run: TranslationRun, id: StepId, patch: Partial<TranslationStep>) =>
   TranslationRun.make({
     ...run,
     steps: run.steps.map((step) => (step.id === id ? { ...step, ...patch } : step)),
   })
+
+const freshSteps = (glossaryOn: boolean) =>
+  (glossaryOn ? glossaryStepIds : stepIds).map((id) => ({
+    id,
+    status: 'pending' as const,
+    notes: [],
+  }))
 
 const linesText = (count: number) => (count === 1 ? '1 line' : `${count} lines`)
 
@@ -173,6 +259,10 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
   const ledgers = new Map<string, SpendLedger>()
   const titles = new Map<string, string>()
   const background = yield* Background
+  const llmBatches = yield* LlmBatches
+  const waits = yield* makeWaitingRuns
+  const waiting = new Set<string>()
+  const cancelling = new Set<string>()
 
   const latest = yield* SubscriptionRef.make<ReadonlyMap<string, TranslationRun | undefined>>(
     new Map(),
@@ -240,18 +330,38 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
     Effect.forkScoped,
   )
 
-  for (const { run } of yield* Effect.orDie(unfinishedRuns())) {
-    yield* save(
+  const saveStopped = (run: TranslationRun, error: string) =>
+    save(
       TranslationRun.make({
         ...run,
         status: 'failed',
-        error: 'Wenbu closed before this run finished. The game files were not changed.',
+        error,
         steps: run.steps.map((step) =>
           step.status === 'running' ? { ...step, status: 'cancelled' as const } : step,
         ),
       }),
     )
-  }
+
+  const stopWaiting = (runId: string) =>
+    Effect.andThen(
+      waits.remove(runId),
+      Effect.sync(() => waiting.delete(runId)),
+    )
+
+  /** Wakes often, because a timer stands still while the computer sleeps. */
+  const waitUntil = Effect.fnUntraced(function* (time: DateTime.Utc) {
+    while (true) {
+      const left = Duration.millis(
+        DateTime.toEpochMillis(time) - DateTime.toEpochMillis(yield* DateTime.now),
+      )
+
+      if (Duration.toMillis(left) <= 0) {
+        return
+      }
+
+      yield* Effect.sleep(Duration.min(left, checkEvery))
+    }
+  })
 
   const translate = Effect.fnUntraced(function* (
     gameId: string,
@@ -262,6 +372,7 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
     ledger: SpendLedger,
     price: ModelPrice | undefined,
     promptOf: PromptOf,
+    plan: RunPlan,
   ) {
     const translations = new Map<string, string>()
     const errors = new Map<string, number>()
@@ -270,14 +381,249 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
     const entryIdsOf = new Map(items.map((item) => [item.id, item.entryIds]))
     const sourceOf = new Map(items.map((item) => [item.id, item.src]))
 
-    for (let round = 1; round <= settings.retryRounds; round++) {
-      const pending = items.filter((item) => !translations.has(item.id))
+    const requestOf = (batch: ReadonlyArray<TranslationItem>) => ({
+      presetId: settings.presetId,
+      feature: 'rpg-translation' as const,
+      gameId,
+      system: systemPrompt,
+      prompt: promptOf(batch),
+      timeout: `${settings.timeoutSeconds} seconds` as const,
+    })
+
+    const accept = Effect.fnUntraced(function* (
+      round: number,
+      batch: ReadonlyArray<TranslationItem>,
+      completion: Completion,
+      settled: { actual: Spend },
+    ) {
+      settled.actual = {
+        usd:
+          completion.costUsd ??
+          spendOf(price, completion.usage.inputTokens, completion.usage.outputTokens).usd,
+        tokens: completion.usage.inputTokens + completion.usage.outputTokens,
+      }
+
+      const replied = parseNumberedReply(completion, batch, settings)
+
+      // A reply that lost codes goes back for another round; the last round keeps it for review.
+      const found =
+        round === settings.retryRounds
+          ? replied
+          : new Map(
+              [...replied].filter(([id, text]) =>
+                keepsFormatting(sourceOf.get(id) ?? '', text, settings.formatting),
+              ),
+            )
+
+      for (const [id, text] of found) {
+        translations.set(id, text)
+        translatedLines += entryIdsOf.get(id)?.length ?? 0
+      }
+
+      yield* lines.saveTranslations(
+        gameId,
+        [...found].flatMap(([id, text]) =>
+          (entryIdsOf.get(id) ?? []).map((entryId) => ({ entryId, text })),
+        ),
+      )
+
+      yield* Effect.logDebug('Batch translated').pipe(
+        Effect.annotateLogs({
+          round,
+          items: batch.length,
+          found: found.size,
+          inputTokens: completion.usage.inputTokens,
+          outputTokens: completion.usage.outputTokens,
+        }),
+      )
+
+      yield* update(gameId, (run) =>
+        withStep(
+          TranslationRun.make({
+            ...run,
+            lines: { ...run.lines, translated: translatedLines },
+            usage: {
+              inputTokens: run.usage.inputTokens + completion.usage.inputTokens,
+              outputTokens: run.usage.outputTokens + completion.usage.outputTokens,
+              ...(completion.costUsd === undefined && run.usage.costUsd === undefined
+                ? {}
+                : { costUsd: (run.usage.costUsd ?? 0) + (completion.costUsd ?? 0) }),
+            },
+          }),
+          'translate',
+          {
+            summary: `${count(translatedLines, 'line')} of ${entries.length.toLocaleString('en-US')}${round > 1 ? ` · round ${round}` : ''}`,
+          },
+        ),
+      )
+
+      if (!hasNumberedLines(completion.text)) {
+        return yield* failed('The reply had none of the lines Wenbu asked for.')
+      }
+    })
+
+    const noteFailure = Effect.fnUntraced(function* (
+      round: number,
+      itemCount: number,
+      reason: string,
+    ) {
+      const message = readableError(reason)
+
+      yield* Effect.logWarning('Translation batch failed').pipe(
+        Effect.annotateLogs({ round, items: itemCount, error: message }),
+      )
+
+      if (!errors.has(message) && errors.size >= noteLimit) {
+        return
+      }
+
+      errors.set(message, (errors.get(message) ?? 0) + 1)
+      yield* update(gameId, (run) => withStep(run, 'translate', { notes: errorNotes(errors) }))
+    })
+
+    const reserved = new Map<number, Spend>()
+
+    const submitBatch = Effect.fnUntraced(function* (priceShare: number) {
+      const requests: Array<ReadonlyArray<TranslationItem>> = []
+
+      for (const batch of batchesOf(items, settings.chunkTokens)) {
+        const tokens = batchTokens(settings, batch, promptOf)
+        const full = spendOf(price, tokens.input, tokens.output)
+        const estimate = { ...full, usd: full.usd * priceShare }
+
+        if (!(yield* ledger.reserve(estimate))) {
+          break
+        }
+
+        reserved.set(requests.length, estimate)
+        requests.push(batch)
+      }
+
+      if (requests.length === 0) {
+        return undefined
+      }
+
+      return yield* llmBatches
+        .submit(
+          settings.presetId,
+          requests.map((batch) => requestOf(batch)),
+        )
+        .pipe(
+          Effect.map((id): SentBatch => ({ id, requests })),
+          Effect.tap((sent) => waits.setBatch(plan.runId, sent)),
+          // A batch that is sent but not stored would be paid for and lost.
+          Effect.uninterruptible,
+        )
+    })
+
+    const awaitBatch = Effect.fnUntraced(function* (sent: SentBatch) {
+      while (true) {
+        const state = yield* llmBatches.check(settings.presetId, sent.id).pipe(
+          Effect.retry({
+            schedule: Schedule.spaced(checkEvery),
+            while: (error) => isRequestError(error) && error.retryable === true,
+          }),
+        )
+
+        if (state.ended) {
+          yield* update(gameId, (run) => TranslationRun.make(Struct.omit(run, ['batch'])))
+
+          return
+        }
+
+        yield* update(gameId, (run) =>
+          TranslationRun.make({
+            ...run,
+            batch: { answered: state.done, requests: sent.requests.length },
+          }),
+        )
+
+        yield* Effect.sleep(checkEvery)
+        yield* gameOf(gameId)
+      }
+    })
+
+    /** Gives the lines whose requests were answered; only those are worth asking again. */
+    const translateBatch = Effect.fnUntraced(
+      function* (priceShare: number) {
+        const sent = plan.sent ?? (yield* submitBatch(priceShare))
+
+        if (sent === undefined) {
+          return []
+        }
+
+        for (const item of sent.requests.flat()) {
+          entryIdsOf.set(item.id, item.entryIds)
+          sourceOf.set(item.id, item.src)
+        }
+
+        yield* awaitBatch(sent)
+
+        const replies = yield* llmBatches
+          .replies(settings.presetId, sent.id, { feature: 'rpg-translation', gameId })
+          .pipe(
+            Effect.retry({
+              schedule: Schedule.spaced(checkEvery),
+              while: (error) => isRequestError(error) && error.retryable === true,
+            }),
+          )
+
+        const answered = new Set<string>()
+
+        yield* Effect.forEach(
+          replies,
+          Effect.fnUntraced(function* ({ index, completion, error }) {
+            const batch = sent.requests[index]
+
+            if (batch === undefined) {
+              return
+            }
+
+            const estimate = reserved.get(index) ?? { usd: 0, tokens: 0 }
+            const settled = { actual: { usd: 0, tokens: 0 } }
+
+            if (completion !== undefined) {
+              batch.forEach((item) => answered.add(item.id))
+
+              yield* accept(1, batch, completion, settled).pipe(
+                Effect.catch((failure) => noteFailure(1, batch.length, error ?? failure.message)),
+              )
+            } else {
+              yield* noteFailure(1, batch.length, error ?? 'The provider sent no answer.')
+            }
+
+            yield* ledger.settle(estimate, settled.actual)
+          }),
+          { discard: true },
+        )
+
+        const run = yield* current(gameId)
+
+        if (run !== undefined) {
+          yield* save(run)
+        }
+
+        yield* stopWaiting(plan.runId)
+
+        return items.filter((item) => answered.has(item.id))
+      },
+      Effect.mapError((error) => asTranslationError(error)),
+    )
+
+    const asked =
+      plan.batchPriceShare === undefined ? items : yield* translateBatch(plan.batchPriceShare)
+
+    const firstRound = plan.batchPriceShare === undefined ? 1 : 2
+    const retryable = (yield* ledger.stopped) ? [] : asked
+
+    for (let round = firstRound; round <= settings.retryRounds; round++) {
+      const pending = retryable.filter((item) => !translations.has(item.id))
 
       if (pending.length === 0) {
         break
       }
 
-      const batches = batchesOf(pending, settings.chunkTokens / 2 ** (round - 1))
+      const batches = batchesOf(pending, settings.chunkTokens / batchShrink ** (round - 1))
 
       yield* update(gameId, (run) =>
         withStep(run, 'translate', {
@@ -286,104 +632,21 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
       )
 
       const send = (batch: ReadonlyArray<TranslationItem>, settled: { actual: Spend }) =>
-        Effect.gen(function* () {
-          const completion = yield* llm.complete({
-            presetId: settings.presetId,
-            feature: 'rpg-translation',
-            gameId,
-            system: systemPrompt,
-            prompt: yield* promptOf(batch),
-            timeout: `${settings.timeoutSeconds} seconds`,
-          })
-
-          const replied = yield* parseReply(completion.text, batch, settings).pipe(
-            Effect.mapError(() => failed('The reply was not the JSON Wenbu asked for.')),
-          )
-
-          // A reply that lost codes goes back for another round; the last round keeps it for review.
-          const found =
-            round === settings.retryRounds
-              ? replied
-              : new Map(
-                  [...replied].filter(([id, text]) =>
-                    keepsFormatting(sourceOf.get(id) ?? '', text, settings.formatting),
-                  ),
-                )
-
-          settled.actual = {
-            usd:
-              completion.costUsd ??
-              spendOf(price, completion.usage.inputTokens, completion.usage.outputTokens).usd,
-            tokens: completion.usage.inputTokens + completion.usage.outputTokens,
-          }
-
-          for (const [id, text] of found) {
-            translations.set(id, text)
-            translatedLines += entryIdsOf.get(id)?.length ?? 0
-          }
-
-          yield* lines.saveTranslations(
-            gameId,
-            [...found].flatMap(([id, text]) =>
-              (entryIdsOf.get(id) ?? []).map((entryId) => ({ entryId, text })),
-            ),
-          )
-
-          yield* Effect.logDebug('Batch translated').pipe(
-            Effect.annotateLogs({
-              round,
-              items: batch.length,
-              found: found.size,
-              inputTokens: completion.usage.inputTokens,
-              outputTokens: completion.usage.outputTokens,
-            }),
-          )
-
-          yield* update(gameId, (run) =>
-            withStep(
-              TranslationRun.make({
-                ...run,
-                lines: { ...run.lines, translated: translatedLines },
-                usage: {
-                  inputTokens: run.usage.inputTokens + completion.usage.inputTokens,
-                  outputTokens: run.usage.outputTokens + completion.usage.outputTokens,
-                  ...(completion.costUsd === undefined && run.usage.costUsd === undefined
-                    ? {}
-                    : { costUsd: (run.usage.costUsd ?? 0) + (completion.costUsd ?? 0) }),
-                },
-              }),
-              'translate',
-              {
-                summary: `${count(translatedLines, 'line')} of ${entries.length.toLocaleString('en-US')}${round > 1 ? ` · round ${round}` : ''}`,
-              },
-            ),
-          )
-        }).pipe(
-          Effect.catch((error) => {
-            const message = readableError(error.message)
-
-            const logged = Effect.logWarning('Translation batch failed').pipe(
-              Effect.annotateLogs({ round, items: batch.length, error: message }),
-            )
-
-            if (!errors.has(message) && errors.size >= noteLimit) {
-              return logged
-            }
-
-            errors.set(message, (errors.get(message) ?? 0) + 1)
-
-            return Effect.andThen(
-              logged,
-              update(gameId, (run) => withStep(run, 'translate', { notes: errorNotes(errors) })),
-            )
+        llm.complete(requestOf(batch)).pipe(
+          Effect.retry({
+            schedule: requestRetries,
+            times: 4,
+            while: (error) => isRequestError(error) && error.retryable === true,
           }),
+          Effect.flatMap((completion) => accept(round, batch, completion, settled)),
+          Effect.catch((error) => noteFailure(round, batch.length, error.message)),
         )
 
       yield* Effect.forEach(
         batches,
         (batch) =>
           Effect.gen(function* () {
-            const tokens = yield* batchTokens(settings, batch, promptOf)
+            const tokens = batchTokens(settings, batch, promptOf)
             const estimate = spendOf(price, tokens.input, tokens.output)
 
             if (!(yield* ledger.reserve(estimate))) {
@@ -471,9 +734,19 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
     ledger: SpendLedger,
     price: ModelPrice | undefined,
     glossaryOn: boolean,
+    plan: RunPlan,
   ) {
     const step = (id: StepId, patch: Partial<TranslationStep>) =>
       update(game.id, (run) => withStep(run, id, patch))
+
+    if (plan.startsAt !== undefined) {
+      yield* waitUntil(plan.startsAt)
+      yield* gameOf(game.id)
+      yield* stopWaiting(plan.runId)
+
+      yield* update(game.id, (run) => TranslationRun.make(Struct.omit(run, ['startsAt'])))
+      yield* ensureUnchanged(game)
+    }
 
     yield* step('prepare', { status: 'running' })
 
@@ -544,11 +817,24 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
       return entryIds.length === 0 ? [] : [{ ...item, entryIds }]
     })
 
-    const keptLines = prepared.entries.filter((entry) => translatedBefore.has(entry.id)).length
-
     const sending = glossaryOn
       ? yield* glossaryRun(game, settings, prepared.entries, items, ledger, price)
-      : { items, promptOf: (batch: ReadonlyArray<TranslationItem>) => batchPrompt(settings, batch) }
+      : {
+          items,
+          promptOf: (batch: ReadonlyArray<TranslationItem>) => batchPrompt(settings, batch),
+          speakerOf: undefined,
+        }
+
+    const { reused, remaining } = reuseFinished(
+      sending.items,
+      finishedLines(yield* lines.lines(game.id)),
+      sending.speakerOf,
+    )
+
+    yield* lines.saveTranslations(game.id, reused)
+
+    const keptLines =
+      prepared.entries.filter((entry) => translatedBefore.has(entry.id)).length + reused.length
 
     yield* step('translate', { status: 'running' })
 
@@ -556,11 +842,12 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
       game.id,
       settings,
       prepared.entries,
-      sending.items,
+      remaining,
       keptLines,
       ledger,
       price,
       sending.promptOf,
+      plan,
     )
 
     const untranslated = prepared.entries.length - translated.translatedLines
@@ -632,6 +919,30 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
     return state satisfies RunStatus
   })
 
+  const abandonBatch = Effect.fnUntraced(function* (gameId: string, runId: string) {
+    const stored = yield* waits.find(runId)
+
+    if (stored?.batch == null) {
+      return
+    }
+
+    yield* llmBatches
+      .cancel(stored.settings.presetId, stored.batch.id)
+      .pipe(
+        Effect.catch((error) =>
+          Effect.logWarning('Batch not cancelled').pipe(
+            Effect.annotateLogs({ game: gameId, error: error.message }),
+          ),
+        ),
+      )
+
+    yield* update(gameId, (run) =>
+      withStep(run, 'translate', {
+        notes: ['The provider can still charge for requests it had already answered.'],
+      }),
+    )
+  })
+
   const finish = (
     gameId: string,
     exit: Exit.Exit<RunStatus, TranslationError | { readonly message: string }>,
@@ -639,6 +950,18 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
     Effect.gen(function* () {
       const finishedAt = yield* now
       const interrupted = Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+      const runId = (yield* current(gameId))?.id
+
+      if (runId !== undefined && waiting.has(runId)) {
+        if (interrupted && !cancelling.has(gameId)) {
+          return yield* Effect.logInfo('Game translation waits for the next start').pipe(
+            Effect.annotateLogs({ game: gameId }),
+          )
+        }
+
+        yield* abandonBatch(gameId, runId)
+        yield* stopWaiting(runId)
+      }
 
       const error = Exit.isFailure(exit)
         ? Option.match(Cause.findErrorOption(exit.cause), {
@@ -669,11 +992,13 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
 
       const run = yield* current(gameId)
 
-      if (run !== undefined) {
+      const gameExists = Exit.isSuccess(yield* Effect.exit(games.get(gameId)))
+
+      if (run !== undefined && gameExists) {
         yield* save(run)
       }
 
-      if (run !== undefined && status !== 'cancelled') {
+      if (run !== undefined && gameExists && status !== 'cancelled') {
         yield* background.notify(runNotice(run, titles.get(gameId) ?? 'The game'))
       }
 
@@ -717,8 +1042,9 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
   ) {
     const game = yield* gameOf(gameId)
 
-    const settings = yield* getSettings
-    const preset = yield* describePreset(settings)
+    const saved = yield* getSettings
+    const preset = yield* describePreset(saved)
+    const settings = fitBatches(saved, preset.maxOutputTokens)
 
     const prepared = prepareEntries(
       yield* gameData
@@ -740,6 +1066,8 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
 
     const translatedInFiles = new Set(inFiles.map((found) => found.entryId))
 
+    const diff = diffSources(stored, prepared.entries)
+
     const pending =
       stored.length === 0
         ? new Set(
@@ -747,15 +1075,30 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
               .map((entry) => entry.id)
               .filter((entryId) => !translatedInFiles.has(entryId)),
           )
-        : pendingOf(diffSources(stored, prepared.entries), scope)
+        : pendingOf(diff, scope)
 
-    const items = prepared.items.flatMap((item) => {
+    const textInFiles = new Map(inFiles.map((found) => [found.entryId, found.text]))
+
+    const finished = finishedLines(
+      diff.lines.map((line) => ({
+        entryId: line.entry.id,
+        sourceText: line.entry.src,
+        context: line.entry.context,
+        translatedText: line.translatedText ?? textInFiles.get(line.entry.id),
+        origin: line.origin,
+        locked: line.locked,
+        writeSkipped: line.from?.writeSkipped,
+      })),
+    )
+
+    const wanted = prepared.items.flatMap((item) => {
       const entryIds = item.entryIds.filter((entryId) => pending.has(entryId))
 
       return entryIds.length === 0 ? [] : [{ ...item, entryIds }]
     })
 
-    const cost = yield* estimateCost(settings, items, preset.price)
+    const { remaining: items } = reuseFinished(wanted, finished)
+    const cost = estimateCost(settings, items, preset.price)
 
     // A failing glossary estimate must not take away the estimate the panel shows today.
     const withGlossary = yield* glossary
@@ -771,9 +1114,31 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
 
     const glossaryOn = Option.exists(withGlossary, (found) => found.summary.enabled)
 
+    const total = glossaryOn && Option.isSome(withGlossary) ? withGlossary.value.withGlossary : cost
+
+    const { offPeak, batchPriceShare } = preset
+
     return {
       scope,
-      ...(glossaryOn && Option.isSome(withGlossary) ? withGlossary.value.withGlossary : cost),
+      ...total,
+      ...(total.costUsd === undefined || preset.price === undefined || offPeak === undefined
+        ? {}
+        : {
+            offPeak: {
+              startsAt: DateTime.formatIso(offPeak.startsAt),
+              costUsd: scaled(total.costUsd, offPeak.price.input / preset.price.input),
+            },
+          }),
+      ...(batchPriceShare === undefined
+        ? {}
+        : {
+            batch:
+              total.costUsd === undefined
+                ? {}
+                : { costUsd: scaled(total.costUsd, batchPriceShare) },
+          }),
+      ...(preset.thinking === true ? { thinking: true } : {}),
+      lines: pending.size,
       ...(preset.price === undefined ? {} : { price: preset.price }),
       ...(Option.isSome(withGlossary) ? { glossary: withGlossary.value.summary } : {}),
     }
@@ -800,6 +1165,7 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
   const start = Effect.fn('GameTranslation.start')(function* (
     gameId: string,
     scope: TranslationScope,
+    pace: TranslationPace,
     spendLimit: SpendLimit | undefined,
   ) {
     if (yield* FiberMap.has(fibers, gameId)) {
@@ -818,8 +1184,16 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
       })
     }
 
-    const settings = yield* getSettings
-    const preset = yield* describePreset(settings)
+    const saved = yield* getSettings
+    const preset = yield* describePreset(saved)
+    const settings = fitBatches(saved, preset.maxOutputTokens)
+
+    if (pace === 'batch' && preset.batchPriceShare === undefined) {
+      return yield* new TranslationError({
+        reason: 'invalid',
+        message: "Wenbu can't send batches to this preset's provider.",
+      })
+    }
 
     yield* ensureSameLanguage(gameId, settings.targetLanguage)
     yield* ensureUnchanged(game)
@@ -833,7 +1207,7 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
 
     const glossaryOn = yield* glossary.isEnabled(gameId)
     const limit = spendLimit ?? settings.spendLimit
-    const ledger = yield* makeLedger(limit, preset.price !== undefined)
+    const startsAt = pace === 'off-peak' ? preset.offPeak?.startsAt : undefined
 
     const needed = yield* gameData
       .spaceToTranslate(game)
@@ -849,18 +1223,43 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
       presetName: `${preset.presetName} · ${preset.modelName}`,
       targetLanguage: settings.targetLanguage,
       scope,
+      ...(pace === 'now' ? {} : { pace }),
+      ...(startsAt === undefined ? {} : { startsAt: DateTime.formatIso(startsAt) }),
       ...(limit === undefined ? {} : { spendLimit: limit }),
       lines: { total: 0, translated: 0, written: 0 },
       usage: { inputTokens: 0, outputTokens: 0 },
-      steps: (glossaryOn ? glossaryStepIds : stepIds).map((id) => ({
-        id,
-        status: 'pending' as const,
-        notes: [],
-      })),
+      steps: freshSteps(glossaryOn),
     })
 
-    titles.set(gameId, game.title)
     yield* save(run)
+
+    if (pace === 'batch' || startsAt !== undefined) {
+      yield* waits.add(run.id, gameId, settings)
+      waiting.add(run.id)
+    }
+
+    yield* launch(game, run, settings, preset)
+  })
+
+  const launch = Effect.fnUntraced(function* (
+    game: Game,
+    run: TranslationRun,
+    settings: TranslationSettings,
+    preset: PresetDescription,
+    sent?: SentBatch,
+  ) {
+    const gameId = game.id
+    const startsAt = run.startsAt === undefined ? undefined : preset.offPeak?.startsAt
+    const price = startsAt === undefined ? preset.price : preset.offPeak?.price
+    const ledger = yield* makeLedger(run.spendLimit, preset.price !== undefined)
+    const { inputTokens, outputTokens, costUsd } = run.usage
+
+    yield* ledger.settle(
+      { usd: 0, tokens: 0 },
+      { usd: costUsd ?? 0, tokens: inputTokens + outputTokens },
+    )
+
+    titles.set(gameId, game.title)
     yield* publish(gameId, run)
 
     yield* Effect.logInfo('Game translation started').pipe(
@@ -868,12 +1267,26 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
         game: gameId,
         engine: game.engine,
         target: settings.targetLanguage,
+        pace: run.pace ?? 'now',
         workers: settings.workers,
         rounds: settings.retryRounds,
       }),
     )
 
-    const workflow = runWorkflow(game, settings, scope, ledger, preset.price, glossaryOn).pipe(
+    const workflow = runWorkflow(
+      game,
+      settings,
+      run.scope ?? 'missing',
+      ledger,
+      price,
+      run.steps.some((step) => step.id === 'glossary'),
+      {
+        runId: run.id,
+        startsAt,
+        batchPriceShare: run.pace === 'batch' ? preset.batchPriceShare : undefined,
+        sent,
+      },
+    ).pipe(
       Effect.ensuring(Effect.sync(() => ledgers.delete(gameId))),
       Effect.mapError((error) => asTranslationError(error)),
       Effect.onExit((exit) => finish(gameId, exit)),
@@ -883,6 +1296,61 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
 
     yield* FiberMap.run(fibers, gameId, workflow)
   })
+
+  const resume = Effect.fnUntraced(function* (run: TranslationRun) {
+    const stored = yield* waits.find(run.id)
+
+    if (stored === undefined) {
+      return yield* failed(
+        'Wenbu closed before this run finished. The game files were not changed.',
+      )
+    }
+
+    const game = yield* gameOf(run.gameId)
+    const preset = yield* describePreset(stored.settings)
+
+    if (run.pace === 'batch' && preset.batchPriceShare === undefined) {
+      return yield* failed("The preset now uses a provider Wenbu can't send batches to.")
+    }
+
+    yield* ensureUnchanged(game)
+    waiting.add(run.id)
+
+    const fresh = TranslationRun.make({
+      ...Struct.omit(run, ['startsAt', 'batch']),
+      ...(preset.offPeak === undefined || run.startsAt === undefined
+        ? {}
+        : { startsAt: DateTime.formatIso(preset.offPeak.startsAt) }),
+      lines: { total: 0, translated: 0, written: 0 },
+      steps: freshSteps(run.steps.some((step) => step.id === 'glossary')),
+    })
+
+    if (run.startsAt !== undefined && fresh.startsAt === undefined) {
+      yield* stopWaiting(run.id)
+    }
+
+    yield* launch(game, fresh, stored.settings, preset, stored.batch ?? undefined)
+  })
+
+  const resumeWaiting = Effect.gen(function* () {
+    for (const { run } of yield* Effect.orDie(unfinishedRuns())) {
+      yield* resume(run).pipe(
+        Effect.catch((error) =>
+          Effect.andThen(
+            saveStopped(run, error.message),
+            Effect.andThen(abandonBatch(run.gameId, run.id), stopWaiting(run.id)),
+          ),
+        ),
+      )
+    }
+  })
+
+  const cancel = (gameId: string) =>
+    Effect.suspend(() => {
+      cancelling.add(gameId)
+
+      return FiberMap.remove(fibers, gameId)
+    }).pipe(Effect.ensuring(Effect.sync(() => cancelling.delete(gameId))))
 
   const remove = Effect.fn('GameTranslation.remove')(function* (gameId: string) {
     if (yield* FiberMap.has(fibers, gameId)) {
@@ -945,7 +1413,8 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
     start,
     estimate,
     setRunSpendLimit,
-    cancel: (gameId: string) => FiberMap.remove(fibers, gameId),
+    resumeWaiting,
+    cancel,
     remove,
     listRuns,
     watch,

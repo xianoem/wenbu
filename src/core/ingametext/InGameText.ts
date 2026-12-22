@@ -25,7 +25,7 @@ import type { ConnectedGame } from '../livecontrols/LiveControls'
 import { LiveControls } from '../livecontrols/LiveControls'
 import { LlmClient } from '../llm/LlmClient'
 import * as SettingsStore from '../platform/SettingsStore'
-import { parseReply, systemPrompt } from '../translation/Batches'
+import { parseJsonReply, systemPrompt } from '../translation/Batches'
 import { type EntryKey, InGameTextStore, type StoredEntry } from './InGameTextStore'
 
 const Report = Schema.Struct({
@@ -268,7 +268,7 @@ export const makeInGameTextRpc = (timing: InGameTextTiming) =>
           entryIds: [],
         }))
 
-        return yield* parseReply(reply.text, items, settings).pipe(
+        return yield* parseJsonReply(reply.text, items, settings).pipe(
           Effect.mapError(
             () =>
               new InGameTextError({

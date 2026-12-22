@@ -1,6 +1,7 @@
 import { Predicate } from 'effect'
 import type { TranslationSettings } from '#contract/GameTranslation'
 import { isControlCodesOnly } from './ControlCodes'
+import { lineTag } from './LineTag'
 import { noProtectedText, type ProtectedText, protectionOf } from './ProtectedText'
 import type { TextLocation } from './TextLocations'
 
@@ -74,31 +75,25 @@ const skipReasonOf = (
   return checks.find(([applies]) => applies)?.[1]
 }
 
-const itemsOf = (entries: ReadonlyArray<TextEntry>, reuseDuplicates: boolean) => {
-  if (!reuseDuplicates) {
-    return entries.map((entry) => ({
-      id: entry.id,
-      src: entry.src,
-      context: entry.context,
-      entryIds: [entry.id],
-    }))
-  }
+/** Lines with the same key are translated once: the same text, said by the same speaker or used the same way. */
+export const repeatKey = (line: { readonly src: string; readonly context: string }) =>
+  `${lineTag(line.context)}|${line.src}`
 
-  const bySource = new Map<string, TranslationItem>()
+const itemsOf = (entries: ReadonlyArray<TextEntry>): ReadonlyArray<TranslationItem> =>
+  [...Map.groupBy(entries, (entry) => repeatKey(entry)).values()].flatMap((repeats) => {
+    const [first] = repeats
 
-  for (const entry of entries) {
-    const existing = bySource.get(entry.src)
-
-    bySource.set(
-      entry.src,
-      existing === undefined
-        ? { id: entry.id, src: entry.src, context: entry.context, entryIds: [entry.id] }
-        : { ...existing, entryIds: [...existing.entryIds, entry.id] },
-    )
-  }
-
-  return [...bySource.values()]
-}
+    return first === undefined
+      ? []
+      : [
+          {
+            id: first.id,
+            src: first.src,
+            context: first.context,
+            entryIds: repeats.map((entry) => entry.id),
+          },
+        ]
+  })
 
 export const prepareEntries = (
   locations: ReadonlyArray<TextLocation>,
@@ -141,5 +136,5 @@ export const prepareEntries = (
     })
   }
 
-  return { entries, items: itemsOf(entries, settings.reuseDuplicates), skipped }
+  return { entries, items: itemsOf(entries), skipped }
 }

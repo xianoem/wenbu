@@ -15,7 +15,7 @@ function EstimateBox({
 }: {
   readonly label: string
   readonly value: ReactNode
-  readonly detail: string
+  readonly detail: ReactNode
 }) {
   return (
     <div className="flex flex-col rounded-2xl bg-muted px-3.5 py-2.5">
@@ -23,6 +23,28 @@ function EstimateBox({
       <span className="mt-0.5 text-lg font-semibold tracking-tight">{value}</span>
       <span className="text-xs text-muted-foreground">{detail}</span>
     </div>
+  )
+}
+
+function CostDetail({ estimate, high }: { readonly estimate: Estimate; readonly high: number }) {
+  const { glossary, thinking } = estimate
+
+  if (glossary?.enabled !== true && thinking !== true) {
+    return `up to ${formatUsd(high)} with retries`
+  }
+
+  return (
+    <>
+      {glossary?.enabled === true
+        ? `glossary adds ${extraText(glossary)}`
+        : `up to ${formatUsd(high)}`}
+      {thinking === true ? (
+        <span title="The model thinks before it answers, which can cost several times more than this estimate. You can turn reasoning off in the preset.">
+          {' · '}
+          <span className="text-warning">reasoning is on</span>
+        </span>
+      ) : null}
+    </>
   )
 }
 
@@ -55,11 +77,7 @@ export function TranslationEstimate({
         <EstimateBox
           label="Cost, about"
           value={formatUsd(estimate.costUsd.low)}
-          detail={
-            estimate.glossary?.enabled === true
-              ? `glossary adds ${extraText(estimate.glossary)}`
-              : `up to ${formatUsd(estimate.costUsd.high)} with retries`
-          }
+          detail={<CostDetail estimate={estimate} high={estimate.costUsd.high} />}
         />
       )}
       <div className="flex flex-col rounded-2xl bg-muted px-3.5 py-2.5">

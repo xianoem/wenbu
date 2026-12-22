@@ -188,17 +188,20 @@ describe('prepareEntries', () => {
     })
   })
 
-  it('sends duplicate text once when reuse is on', () => {
-    const prepared = prepareEntries([at('/a', '宝箱'), at('/b', '宝箱'), at('/c', '扉')], {
-      ...defaultTranslationSettings,
-      reuseDuplicates: true,
-    })
+  it('sends repeated text once for each way it is used', () => {
+    const choice = { ...at('/c', 'はい'), context: 'Map001.json -> events[1] -> Show Choices[0]' }
 
-    expect(prepared.entries).toHaveLength(3)
+    const prepared = prepareEntries(
+      [at('/a', 'はい'), at('/b', 'はい'), choice, at('/d', '扉')],
+      defaultTranslationSettings,
+    )
+
+    expect(prepared.entries).toHaveLength(4)
 
     expect(prepared.items.map((item) => item.entryIds)).toEqual([
       ['Map001.json::/a', 'Map001.json::/b'],
       ['Map001.json::/c'],
+      ['Map001.json::/d'],
     ])
   })
 })

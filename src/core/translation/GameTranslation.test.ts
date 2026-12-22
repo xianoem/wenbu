@@ -1,6 +1,7 @@
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import { assert, describe, expect, it } from '@effect/vitest'
 import {
+  DateTime,
   Cause,
   Effect,
   Exit,
@@ -22,6 +23,7 @@ import { SqlClient } from 'effect/sql'
 import {
   defaultTranslationSettings,
   GameTranslationRpc,
+  modeValues,
   type TranslationRun,
   type TranslationSettings,
 } from '#contract/GameTranslation'
@@ -37,6 +39,7 @@ import {
   LlmClientError,
   type PresetDescription,
 } from '../llm/LlmClient'
+import { LlmBatches } from '../llm/LlmBatches'
 import { PresetReferences } from '../llm/PresetReferences'
 import * as Database from '../platform/Database'
 import { DiskSpace } from '../platform/DiskSpace'
@@ -49,20 +52,35 @@ import { GameFileHashes } from './GameFileHashes'
 import { preparationSystem } from './GlossaryPrompts'
 import { TranslationLines } from './TranslationLines'
 
-const Batch = Schema.fromJsonString(
-  Schema.Record(Schema.String, Schema.Struct({ text: Schema.String })),
-)
-
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))
 
-const decodeBatch = Schema.decodeUnknownEffect(Batch)
+const linesOf = (prompt: string) =>
+  (prompt.split('\n\n').at(-1) ?? '').split('\n').map((line) => {
+    const [, number = '', text = ''] = /^(\d+)\|[^|]*\|(.*)$/.exec(line) ?? []
 
-const encodeReply = Schema.encodeEffect(
-  Schema.fromJsonString(Schema.Record(Schema.String, Schema.String)),
-)
+    return { number, text }
+  })
 
 const presets: Record<string, PresetDescription> = {
   'preset-1': { presetName: 'Dialogue', modelName: 'Fake 1', price: { input: 1, output: 2 } },
+  'preset-batch': {
+    presetName: 'Cheap',
+    modelName: 'Fake 4',
+    price: { input: 1, output: 2 },
+    batchPriceShare: 0.5,
+    thinking: true,
+  },
+  get 'preset-peak'() {
+    return {
+      presetName: 'Peak',
+      modelName: 'Fake 5',
+      price: { input: 2, output: 4 },
+      offPeak: {
+        startsAt: DateTime.add(DateTime.nowUnsafe(), { seconds: 1 }),
+        price: { input: 1, output: 2 },
+      },
+    }
+  },
   'preset-free': { presetName: 'Local', modelName: 'Fake 2' },
   'preset-unreported': { presetName: 'Quiet', modelName: 'Fake 3', price: { input: 1, output: 2 } },
 }
@@ -70,6 +88,8 @@ const presets: Record<string, PresetDescription> = {
 const requests: Array<CompletionRequest> = []
 
 const seenLossy = new Set<string>()
+
+const seenFlaky = new Set<string>()
 
 const lossyReply = (text: string) => {
   const first = !seenLossy.has(text)
@@ -122,8 +142,8 @@ const LlmFake = Layer.succeed(LlmClient)({
         }
       }
 
-      const batch = yield* Effect.orDie(decodeBatch(request.prompt.split('\n\n').at(-1) ?? ''))
-      const texts = Object.values(batch).map((item) => item.text)
+      const batch = linesOf(request.prompt)
+      const texts = batch.map((item) => item.text)
 
       if (texts.some((text) => text.includes('hang'))) {
         return yield* Effect.never
@@ -137,23 +157,71 @@ const LlmFake = Layer.succeed(LlmClient)({
         return yield* new LlmClientError({ message: 'The model is unavailable.' })
       }
 
-      const reply = Object.fromEntries(
-        Object.entries(batch)
-          .filter(([, item]) => !item.text.includes('never'))
-          .map(([key, item]) => [key, fakeTranslation(request.prompt, item.text)]),
+      if (texts.some((text) => text.includes('flaky') && !seenFlaky.has(text))) {
+        texts.forEach((text) => seenFlaky.add(text))
+
+        return yield* new LlmClientError({ message: 'Too many requests.', retryable: true })
+      }
+
+      const reply = batch.map((item) =>
+        item.text.includes('never')
+          ? `${item.number}|`
+          : `${item.number}|${fakeTranslation(request.prompt, item.text)}`,
       )
 
       return {
-        text: `\`\`\`json\n${yield* Effect.orDie(encodeReply(reply))}\n\`\`\``,
+        text: texts.some((text) => text.includes('refused')) ? 'I cannot.' : reply.join('\n'),
         usage: { inputTokens: 100, outputTokens: 20 },
         costUsd: request.presetId === 'preset-unreported' ? undefined : 0.5,
       }
     }),
 })
 
+const batches = new Map<string, ReadonlyArray<CompletionRequest>>()
+
+const batchState = { ended: true, cancelled: new Array<string>() }
+
+const BatchesFake = Layer.succeed(LlmBatches)({
+  submit: (_presetId, sent) =>
+    Effect.sync(() => {
+      const id = `batch-${batches.size + 1}`
+
+      batches.set(id, sent)
+
+      return id
+    }),
+  check: (_presetId, id) =>
+    Effect.sync(() => ({
+      ended: batchState.ended,
+      done: 0,
+      total: batches.get(id)?.length ?? 0,
+    })),
+  replies: (_presetId, id) =>
+    Effect.sync(() =>
+      (batches.get(id) ?? []).map((request, index) => {
+        const lines = linesOf(request.prompt)
+
+        if (lines.some((line) => line.text.includes('expired'))) {
+          return { index, error: 'The provider ran out of time for this request.' }
+        }
+
+        const text = lines
+          .map((line) => `${line.number}|${fakeTranslation(request.prompt, line.text)}`)
+          .join('\n')
+
+        return {
+          index,
+          completion: { text, usage: { inputTokens: 100, outputTokens: 20 }, costUsd: 0.25 },
+        }
+      }),
+    ),
+  cancel: (_presetId, id) => Effect.sync(() => batchState.cancelled.push(id)),
+})
+
 const layerWithFree = (
   freeBytes: number,
   platform: Layer.Layer<NodeServices.NodeServices> = NodeServices.layer,
+  database = ':memory:',
 ) =>
   Layer.mergeAll(GameTranslationLive, LibraryRpcLive).pipe(
     Layer.provideMerge(Background.layer),
@@ -161,11 +229,12 @@ const layerWithFree = (
     Layer.provideMerge(Games.layer),
     Layer.provideMerge(GameData.layer),
     Layer.provide(LlmFake),
+    Layer.provide(BatchesFake),
     Layer.provideMerge(PresetReferences.layer),
     Layer.provideMerge(TranslationLines.layer),
     Layer.provideMerge(GameFileHashes.layer),
     Layer.provideMerge(KeyValueStore.layerSql({ table: 'settings' })),
-    Layer.provideMerge(Database.layer(':memory:')),
+    Layer.provideMerge(Database.layer(database)),
     Layer.provideMerge(DiskSpace.fixed(freeBytes)),
     Layer.provideMerge(platform),
   )
@@ -451,6 +520,275 @@ describe('GameTranslation', () => {
       expect(
         (yield* store.lines(game.id)).find((line) => line.sourceText === 'こんにちは！'),
       ).toMatchObject({ change: 'changed', locked: true, previousSource: 'こんにちは' })
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  )
+
+  it.live('sends a repeated line once and puts its translation everywhere', () =>
+    Effect.gen(function* () {
+      const { translation, game, folder, finished, mapText } = yield* setup([])
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+
+      yield* fs.writeFileString(
+        path.join(folder, 'www', 'data', 'Map001.json'),
+        yield* encodeJson(messagesMap(['おはよう', 'こんにちは', 'おはよう'])),
+      )
+
+      const estimate = yield* translation.estimateTranslation({ gameId: game.id })
+
+      yield* translation.startTranslation({ gameId: game.id })
+
+      const run = yield* finished
+
+      expect(estimate).toMatchObject({ lines: 5, batches: 4 })
+      expect(run).toMatchObject({ status: 'translated', lines: { total: 5, translated: 5 } })
+      expect(requestsOf(game.id)).toHaveLength(4)
+      expect((yield* mapText).match(/EN:おはよう/g)).toHaveLength(2)
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  )
+
+  it.live('fills a new line from the same text without asking the model', () =>
+    Effect.gen(function* () {
+      const { translation, game, folder, finished, mapText } = yield* setup([])
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+
+      yield* fs.writeFileString(
+        path.join(folder, 'www', 'data', 'Map001.json'),
+        yield* encodeJson(messagesMap(['おはよう', 'こんにちは'])),
+      )
+
+      yield* translation.startTranslation({ gameId: game.id })
+      yield* finished
+
+      yield* installByHand(folder, game.id, messagesMap(['おはよう', 'こんにちは', 'おはよう']))
+
+      const estimate = yield* translation.estimateTranslation({ gameId: game.id })
+
+      yield* translation.startTranslation({ gameId: game.id })
+
+      const second = yield* firstRun(
+        translation.watchTranslation({ gameId: game.id }),
+        (run) =>
+          run.status !== 'running' && run.steps[0]?.summary === 'Using the saved original files',
+      )
+
+      expect(estimate).toMatchObject({ lines: 1, batches: 0, inputTokens: 0 })
+      expect(second).toMatchObject({ status: 'translated', usage: { inputTokens: 0 } })
+      expect((yield* mapText).match(/EN:おはよう/g)).toHaveLength(2)
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  )
+
+  it.live('counts what an unusable reply cost', () =>
+    Effect.gen(function* () {
+      const { translation, game, finished } = yield* setup(['refused'])
+
+      yield* translation.startTranslation({ gameId: game.id })
+
+      const run = yield* finished
+
+      expect(run.usage).toEqual({ inputTokens: 400, outputTokens: 80, costUsd: 2 })
+
+      expect(run.steps[2]?.notes).toEqual([
+        'The reply had none of the lines Wenbu asked for. (2 batches)',
+      ])
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  )
+
+  it.live('asks again in the same round when the provider is busy', () =>
+    Effect.gen(function* () {
+      const { translation, game, finished } = yield* setup(['flaky'])
+
+      yield* translation.saveTranslationSettings({ ...settings, retryRounds: 1 })
+      yield* translation.startTranslation({ gameId: game.id })
+
+      const run = yield* finished
+
+      expect(run.status).toBe('translated')
+      expect(run.steps[2]?.notes).toEqual([])
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  )
+
+  it.live('translates a game as one half-price batch and asks failed lines again', () =>
+    Effect.gen(function* () {
+      const { translation, game, finished, mapText } = yield* setup([
+        'こんにちは',
+        '\\C[2]lossy batch',
+      ])
+
+      yield* translation.saveTranslationSettings({ ...settings, presetId: 'preset-batch' })
+
+      const estimate = yield* translation.estimateTranslation({ gameId: game.id })
+
+      yield* translation.startTranslation({ gameId: game.id, pace: 'batch' })
+
+      const run = yield* finished
+
+      expect(estimate.thinking).toBe(true)
+      expect(estimate.offPeak).toBeUndefined()
+
+      expect(estimate.batch?.costUsd?.low).toBeCloseTo((estimate.costUsd?.low ?? 0) / 2, 9)
+
+      expect(run).toMatchObject({
+        status: 'translated',
+        pace: 'batch',
+        lines: { total: 3, translated: 3 },
+        usage: { inputTokens: 400, outputTokens: 80, costUsd: 0.75 + 0.5 },
+      })
+
+      expect(requestsOf(game.id)).toHaveLength(1)
+      expect(yield* mapText).toContain('EN:こんにちは')
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  )
+
+  it.live('does not pay the full price for requests a batch never answered', () =>
+    Effect.gen(function* () {
+      const { translation, game, finished } = yield* setup(['expired'])
+
+      yield* translation.saveTranslationSettings({ ...settings, presetId: 'preset-batch' })
+      yield* translation.startTranslation({ gameId: game.id, pace: 'batch' })
+
+      const run = yield* finished
+
+      expect(run).toMatchObject({ status: 'partial', lines: { total: 3, translated: 2 } })
+      expect(requestsOf(game.id)).toHaveLength(0)
+
+      expect(run.steps[2]?.notes).toEqual(['The provider ran out of time for this request.'])
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  )
+
+  it.live('sends only the part of a batch the spending limit covers', () =>
+    Effect.gen(function* () {
+      const { translation, game, finished } = yield* setup(['あ'.repeat(200), 'い'.repeat(200)])
+
+      yield* translation.saveTranslationSettings({ ...settings, presetId: 'preset-batch' })
+
+      yield* translation.startTranslation({
+        gameId: game.id,
+        pace: 'batch',
+        spendLimit: { usd: 0.000_7 },
+      })
+
+      const run = yield* finished
+
+      expect(run.stopped?.reason).toBe('spend-limit')
+      expect(run.lines.translated).toBeGreaterThan(0)
+      expect(run.lines.translated).toBeLessThan(3)
+      expect(requestsOf(game.id)).toHaveLength(0)
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  )
+
+  it.live('refuses a batch when the provider takes none', () =>
+    Effect.gen(function* () {
+      const { translation, game } = yield* setup(['こんにちは'])
+
+      const error = yield* Effect.flip(
+        translation.startTranslation({ gameId: game.id, pace: 'batch' }),
+      )
+
+      expect(error.message).toBe("Wenbu can't send batches to this preset's provider.")
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  )
+
+  it.live('collects an open batch after Wenbu was closed, without sending it again', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const folder = yield* fs.makeTempDirectoryScoped()
+
+      const session = () =>
+        layerWithFree(100 * 1024 ** 3, NodeServices.layer, path.join(folder, 'wenbu.sqlite'))
+
+      const before = batches.size
+
+      const waitingFor = (gameId: string) =>
+        Effect.gen(function* () {
+          const translation = yield* RpcTest.makeClient(GameTranslationRpc)
+
+          yield* firstRun(translation.watchTranslation({ gameId }), () => batches.size > before)
+        })
+
+      const { gameId, mapText } = yield* Effect.gen(function* () {
+        const { translation, game, mapText } = yield* setup(['こんにちは'])
+
+        batchState.ended = false
+        yield* translation.saveTranslationSettings({ ...settings, presetId: 'preset-batch' })
+        yield* translation.startTranslation({ gameId: game.id, pace: 'batch' })
+
+        yield* waitingFor(game.id)
+        yield* Effect.sleep('200 millis')
+
+        return { gameId: game.id, mapText }
+      }).pipe(Effect.provide(session()))
+
+      batchState.ended = true
+
+      const run = yield* Effect.gen(function* () {
+        const translation = yield* RpcTest.makeClient(GameTranslationRpc)
+
+        return yield* firstRun(
+          translation.watchTranslation({ gameId }),
+          (current) => current.status !== 'running',
+        )
+      }).pipe(Effect.provide(session()))
+
+      expect(run).toMatchObject({ status: 'translated', usage: { costUsd: 0.75 } })
+      expect(batches.size).toBe(before + 1)
+      expect(batchState.cancelled).toEqual([])
+      expect(yield* mapText).toContain('EN:こんにちは')
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+
+  it.live('cancels an open batch when the run is cancelled', () =>
+    Effect.gen(function* () {
+      const { translation, game, finished } = yield* setup(['こんにちは'])
+      const before = batches.size
+
+      batchState.ended = false
+      yield* translation.saveTranslationSettings({ ...settings, presetId: 'preset-batch' })
+      yield* translation.startTranslation({ gameId: game.id, pace: 'batch' })
+
+      const waiting = yield* firstRun(
+        translation.watchTranslation({ gameId: game.id }),
+        (run) => run.batch !== undefined,
+      )
+
+      expect(waiting.batch?.requests).toBe(3)
+
+      yield* translation.cancelTranslation({ gameId: game.id })
+      batchState.ended = true
+
+      const run = yield* finished
+
+      expect(run.status).toBe('cancelled')
+      expect(batchState.cancelled.splice(0)).toEqual([`batch-${before + 1}`])
+
+      expect(run.steps[2]?.notes).toEqual([
+        'The provider can still charge for requests it had already answered.',
+      ])
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  )
+
+  it.live('waits for the end of peak hours, then translates', () =>
+    Effect.gen(function* () {
+      const { translation, game, finished } = yield* setup(['こんにちは'])
+
+      yield* translation.saveTranslationSettings({ ...settings, presetId: 'preset-peak' })
+
+      const estimate = yield* translation.estimateTranslation({ gameId: game.id })
+
+      yield* translation.startTranslation({ gameId: game.id, pace: 'off-peak' })
+
+      const waiting = yield* firstRun(translation.watchTranslation({ gameId: game.id }), () => true)
+
+      expect(estimate.offPeak?.costUsd.low).toBeCloseTo((estimate.costUsd?.low ?? 0) / 2, 9)
+      expect(waiting.startsAt).toBeDefined()
+      expect(requestsOf(game.id)).toHaveLength(0)
+
+      const run = yield* finished
+
+      expect(run).toMatchObject({ status: 'translated', pace: 'off-peak' })
+      expect(run.startsAt).toBeUndefined()
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
   )
 
@@ -771,8 +1109,8 @@ describe('GameTranslation', () => {
       const prompts = requestsOf(game.id).map((request) => request.prompt)
 
       expect(run.status).toBe('translated')
-      expect(prompts.some((prompt) => prompt.includes('\\\\AA[1]'))).toBe(false)
-      expect(prompts.some((prompt) => prompt.includes('"lossy あいさつ"'))).toBe(true)
+      expect(prompts.some((prompt) => prompt.includes('\\AA[1]'))).toBe(false)
+      expect(prompts.some((prompt) => prompt.endsWith('1||lossy あいさつ'))).toBe(true)
 
       const text = yield* mapText
 
@@ -1652,13 +1990,33 @@ describe('GameTranslation', () => {
     Effect.gen(function* () {
       const translation = yield* RpcTest.makeClient(GameTranslationRpc)
       const store = yield* KeyValueStore.KeyValueStore
-      const older = Struct.omit(settings, ['reuseDuplicates'])
+      const older = Struct.omit(settings, ['formatting'])
 
       yield* store.set('game-translation', yield* encodeJson(older))
 
       expect(yield* translation.getTranslationSettings()).toEqual({
         ...older,
-        reuseDuplicates: defaultTranslationSettings.reuseDuplicates,
+        formatting: defaultTranslationSettings.formatting,
+      })
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  )
+
+  it.live('gives a saved named speed its current values and keeps custom ones', () =>
+    Effect.gen(function* () {
+      const translation = yield* RpcTest.makeClient(GameTranslationRpc)
+      const store = yield* KeyValueStore.KeyValueStore
+
+      const older = { ...settings, chunkTokens: 512, retryRounds: 16, reuseDuplicates: false }
+
+      yield* store.set('game-translation', yield* encodeJson({ ...older, mode: 'balanced' }))
+
+      expect(yield* translation.getTranslationSettings()).toMatchObject(modeValues.balanced)
+
+      yield* store.set('game-translation', yield* encodeJson({ ...older, mode: 'custom' }))
+
+      expect(yield* translation.getTranslationSettings()).toMatchObject({
+        chunkTokens: 512,
+        retryRounds: 16,
       })
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
   )
@@ -1773,23 +2131,22 @@ const speakingGame = Effect.fnUntraced(function* (folder: string) {
   })
 })
 
-const todaysRequest = (items: string) =>
+const requestFor = (line: string) =>
   [
     'Detect the language of the game text, then translate it into English.',
-    'Return only a JSON object whose keys are the given numbers and whose values are the translated strings.',
-    'Keep control codes (like \\C[2], \\N[1] or \\cself[8]), placeholders (like %1) and line breaks.',
-    items,
+    'Each line is number|tag|text, in the order of the game. The tag says who speaks or what the text is, and is empty when that is not known.',
+    'Reply with one line for each number, written as number|translation, and nothing else.',
+    'Keep control codes (like \\C[2], \\N[1], \\cself[8] or the \\n<> around a name), placeholders (like %1) and line breaks. ⏎ is a line break inside a text.',
+    line,
   ].join('\n\n')
 
-const showText = 'Map001.json -> events[1] pages[0] -> Show Text'
-
-const todaysRequests = [
-  todaysRequest('{"1":{"text":"G","context":"System.json -> currencyUnit"}}'),
-  todaysRequest(`{"1":{"text":"こんにちは","context":"${showText}"}}`),
-  todaysRequest('{"1":{"text":"リナ","context":"Actors.json -> [1].name"}}'),
-  todaysRequest('{"1":{"text":"回復薬","context":"Items.json -> [1].name"}}'),
-  todaysRequest(`{"1":{"text":"回復薬をちょうだい","context":"${showText}"}}`),
-  todaysRequest('{"1":{"text":"魔法の森","context":"System.json -> gameTitle"}}'),
+const requestsWithoutGlossary = [
+  requestFor('1|character name|リナ'),
+  requestFor('1|currency|G'),
+  requestFor('1|game title|魔法の森'),
+  requestFor('1|item name|回復薬'),
+  requestFor('1||こんにちは'),
+  requestFor('1||回復薬をちょうだい'),
 ]
 
 const translationRequests = (gameId: string) =>
@@ -1800,11 +2157,11 @@ const preparationRequests = (gameId: string) =>
 
 const promptFor = (gameId: string, text: string) =>
   translationRequests(gameId).find((request) =>
-    request.prompt.split('\n\n').at(-1)?.includes(`"text":"${text}"`),
+    linesOf(request.prompt).some((line) => line.text === text),
   )?.prompt
 
 describe('Game glossary', () => {
-  it.live('sends exactly the requests of before while the game glossary is off', () =>
+  it.live('sends no speakers or entries while the game glossary is off', () =>
     Effect.gen(function* () {
       const { translation, game, folder, finished } = yield* setup([])
 
@@ -1817,10 +2174,12 @@ describe('Game glossary', () => {
       expect(run.steps.map((step) => step.id)).toEqual(['prepare', 'extract', 'translate', 'apply'])
 
       expect(sent.map((request) => request.system)).toEqual(
-        todaysRequests.map(() => 'You are a careful game localization assistant.'),
+        requestsWithoutGlossary.map(() => 'You are a careful game localization assistant.'),
       )
 
-      expect(sent.map((request) => request.prompt).toSorted()).toEqual(todaysRequests)
+      expect(sent.map((request) => request.prompt).toSorted()).toEqual(
+        requestsWithoutGlossary.toSorted(),
+      )
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
   )
 
@@ -1839,7 +2198,7 @@ describe('Game glossary', () => {
         translationRequests(game.id)
           .map((request) => request.prompt)
           .toSorted(),
-      ).toEqual(todaysRequests)
+      ).toEqual(requestsWithoutGlossary.toSorted())
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
   )
 
@@ -1868,15 +2227,10 @@ describe('Game glossary', () => {
 
       const asked = promptFor(game.id, '回復薬をちょうだい')?.split('\n\n') ?? []
 
-      expect(asked.at(-2)).toBe(
-        '{"characters":[{"name":"リナ","english":"Lina","voice":"Bright and quick."}],"terms":[{"original":"回復薬","english":"Healing Draught"}]}',
-      )
+      expect(asked.at(-2)).toBe('リナ = Lina (Bright and quick.)\n回復薬 = Healing Draught')
+      expect(asked.at(-1)).toBe('1|Lina|回復薬をちょうだい')
 
-      expect(asked.at(-1)).toBe(
-        `{"1":{"text":"回復薬をちょうだい","context":"${showText}","speaker":"Lina"}}`,
-      )
-
-      expect(promptFor(game.id, 'こんにちは')).toBe(todaysRequests[1])
+      expect(promptFor(game.id, 'こんにちは')).toBe(requestFor('1||こんにちは'))
 
       const glossary = yield* translation.getGameGlossary({ gameId: game.id })
 
@@ -1952,8 +2306,7 @@ describe('Game glossary', () => {
 
       const asked = promptFor(game.id, '回復薬をちょうだい') ?? ''
 
-      expect(asked).toContain('{"characters":[{"name":"リナ","english":"Rina","voice":"Shy."}]}')
-      expect(asked).toContain('"speaker":"Rina"')
+      expect(asked).toContain('\n\nリナ = Rina (Shy.)\n\n1|Rina|')
       expect(asked).not.toContain('Healing Draught')
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
   )

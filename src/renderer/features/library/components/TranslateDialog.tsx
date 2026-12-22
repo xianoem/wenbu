@@ -87,7 +87,7 @@ function Breakdown({ estimate }: { readonly estimate: TranslationEstimate }) {
       estimate.inputTokens,
       price?.input,
     ],
-    ['Output · about 1.3× the text', estimate.outputTokens, price?.output],
+    ['Output · about 1.35× the text', estimate.outputTokens, price?.output],
   ] as const
 
   const prepare = glossary === undefined || glossary.prepared ? undefined : glossary.prepare

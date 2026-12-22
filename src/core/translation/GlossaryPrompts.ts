@@ -2,10 +2,10 @@ import { Effect, Schema } from 'effect'
 import type { GameGlossaryEntry, GlossaryEntryKind } from '#contract/GameGlossary'
 import type { TranslationSettings } from '#contract/GameTranslation'
 import { makeMatcher } from '../glossary/GlossaryMatcher'
-import { promptTextOf } from '../rpgmaker/ControlCodes'
+import { lineTag } from '../rpgmaker/LineTag'
 import { speakerKeysOf } from '../rpgmaker/Speakers'
 import type { TextEntry, TranslationItem } from '../rpgmaker/TextEntries'
-import { batchPrompt, fencedJson, instructionsOf } from './Batches'
+import { batchPrompt, fencedJson, instructionsOf, numberedLines } from './Batches'
 import {
   candidateNames,
   type GlossaryMaterial,
@@ -235,62 +235,34 @@ export const makeGlossaryRequests = (
 }
 
 const glossaryGuide =
-  "Use this glossary for the game. Write each name and term the way it gives them. When a line names its speaker, write it in that character's voice."
+  "Use this glossary for the game. Write each name and term the way it gives them; what is in brackets is how a character talks or a note. When a line's tag names its speaker, write it in that character's voice."
 
-const glossaryJson = (entries: ReadonlyArray<GameGlossaryEntry>) => {
-  const characters = entries
-    .filter((entry) => entry.kind === 'character')
-    .map((entry) => ({
-      name: entry.original,
-      english: entry.translation,
-      ...(entry.note === '' ? {} : { voice: entry.note }),
-    }))
+const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim()
 
-  const terms = entries
-    .filter((entry) => entry.kind !== 'character')
-    .map((entry) => ({
-      original: entry.original,
-      english: entry.translation,
-      ...(entry.note === '' ? {} : { note: entry.note }),
-    }))
+const glossaryText = (entries: ReadonlyArray<GameGlossaryEntry>) =>
+  entries
+    .map((entry) => {
+      const note = entry.note === '' ? '' : ` (${oneLine(entry.note)})`
 
-  return {
-    ...(characters.length === 0 ? {} : { characters }),
-    ...(terms.length === 0 ? {} : { terms }),
-  }
-}
+      return `${oneLine(entry.original)} = ${oneLine(entry.translation)}${note}`
+    })
+    .join('\n')
 
-export const glossaryBatchPrompt = Effect.fnUntraced(function* (
+export const glossaryBatchPrompt = (
   settings: TranslationSettings,
   batch: ReadonlyArray<TranslationItem>,
   requests: GlossaryRequests,
-) {
-  const speakers = batch.map((item) => requests.speakerOf(item))
+) => {
   const entries = requests.entriesFor(batch)
 
-  if (entries.length === 0 && speakers.every((speaker) => speaker === undefined)) {
-    return yield* batchPrompt(settings, batch)
+  if (entries.length === 0 && batch.every((item) => requests.speakerOf(item) === undefined)) {
+    return batchPrompt(settings, batch)
   }
-
-  const items = Object.fromEntries(
-    batch.map((item, index) => {
-      const speaker = speakers[index]
-
-      return [
-        String(index + 1),
-        {
-          text: promptTextOf(item.src),
-          context: item.context,
-          ...(speaker === undefined ? {} : { speaker }),
-        },
-      ]
-    }),
-  )
 
   return [
     ...instructionsOf(settings),
     glossaryGuide,
-    ...(entries.length === 0 ? [] : [yield* Effect.orDie(encodeJson(glossaryJson(entries)))]),
-    yield* Effect.orDie(encodeJson(items)),
+    ...(entries.length === 0 ? [] : [glossaryText(entries)]),
+    numberedLines(batch, (item) => requests.speakerOf(item) ?? lineTag(item.context)),
   ].join('\n\n')
-})
+}

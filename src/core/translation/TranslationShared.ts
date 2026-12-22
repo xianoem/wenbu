@@ -3,6 +3,7 @@ import { KeyValueStore } from 'effect/persistence'
 import { SqlClient, SqlSchema } from 'effect/sql'
 import {
   defaultTranslationSettings,
+  modeValues,
   RemovedLine,
   TranslationError,
   type TranslationLine,
@@ -72,6 +73,10 @@ const changeNote = (counts: DiffCounts) => {
   return parts.length === 0 ? undefined : `Since the last run: ${parts.join(', ')}`
 }
 
+/** Named speeds keep up with Wenbu's own values; only custom ones are the user's. */
+export const withModeValues = (settings: TranslationSettings): TranslationSettings =>
+  settings.mode === 'custom' ? settings : { ...settings, ...modeValues[settings.mode] }
+
 export const failed = (message: string) => new TranslationError({ reason: 'failed', message })
 
 const isTranslationError = Schema.is(TranslationError)
@@ -129,7 +134,10 @@ export const makeTranslationShared = Effect.gen(function* () {
     }
   })
 
-  const getSettings = Effect.orDie(settingsStore.get('game-translation'))
+  const getSettings = settingsStore.get('game-translation').pipe(
+    Effect.map((settings) => withModeValues(settings)),
+    Effect.orDie,
+  )
 
   yield* (yield* PresetReferences).register({
     area: 'Game translation',

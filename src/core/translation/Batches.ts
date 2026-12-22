@@ -2,6 +2,7 @@ import { Effect, Predicate, Schema } from 'effect'
 import type { TranslationSettings } from '#contract/GameTranslation'
 import { formattingProblems } from '../rpgmaker/ApplyTranslations'
 import { promptTextOf, restoreEdgeCodes } from '../rpgmaker/ControlCodes'
+import { lineTag } from '../rpgmaker/LineTag'
 import type { TranslationItem } from '../rpgmaker/TextEntries'
 
 export const estimateTokens = (text: string) => {
@@ -16,7 +17,7 @@ export const batchesOf = (items: ReadonlyArray<TranslationItem>, tokenBudget: nu
   let tokens = 0
 
   for (const item of items) {
-    const cost = estimateTokens(item.src) + estimateTokens(item.context)
+    const cost = estimateTokens(item.src)
 
     if (tokens + cost > Math.max(1, tokenBudget) && current.length > 0) {
       batches.push(current)
@@ -37,36 +38,62 @@ export const batchesOf = (items: ReadonlyArray<TranslationItem>, tokenBudget: nu
 
 export const systemPrompt = 'You are a careful game localization assistant.'
 
-const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))
+const lineBreak = '⏎'
+
+export const lineBreakRule = `${lineBreak} is a line break inside a text.`
 
 export const instructionsOf = (settings: TranslationSettings) => [
   `Detect the language of the game text, then translate it into ${settings.targetLanguage}.`,
-  'Return only a JSON object whose keys are the given numbers and whose values are the translated strings.',
-  'Keep control codes (like \\C[2], \\N[1] or \\cself[8]), placeholders (like %1) and line breaks.',
+  'Each line is number|tag|text, in the order of the game. The tag says who speaks or what the text is, and is empty when that is not known.',
+  'Reply with one line for each number, written as number|translation, and nothing else.',
+  `Keep control codes (like \\C[2], \\N[1], \\cself[8] or the \\n<> around a name), placeholders (like %1) and line breaks. ${lineBreakRule}`,
 ]
 
-export const batchPrompt = Effect.fnUntraced(function* (
-  settings: TranslationSettings,
+export const numberedLines = (
   batch: ReadonlyArray<TranslationItem>,
-) {
-  const items = Object.fromEntries(
-    batch.map((item, index) => [
-      String(index + 1),
-      { text: promptTextOf(item.src), context: item.context },
-    ]),
-  )
+  tagOf: (item: TranslationItem) => string = (item) => lineTag(item.context),
+) =>
+  batch
+    .map((item, index) => {
+      const text = promptTextOf(item.src).replace(/\r?\n/g, lineBreak)
 
-  return [...instructionsOf(settings), yield* Effect.orDie(encodeJson(items))].join('\n\n')
-})
+      return `${index + 1}|${tagOf(item).replaceAll('|', ' ')}|${text}`
+    })
+    .join('\n')
+
+export const batchPrompt = (settings: TranslationSettings, batch: ReadonlyArray<TranslationItem>) =>
+  [...instructionsOf(settings), numberedLines(batch)].join('\n\n')
+
+const nameTag = /\\[A-Za-z]+<[^>]+>/
+
+const sizeCodes = ['\\{', '\\}']
+
+const keepsNameTag = (source: string, translated: string) =>
+  !nameTag.test(source) || nameTag.test(translated)
+
+const keepsSizeCodes = (source: string, translated: string) =>
+  sizeCodes.every((code) => !source.includes(code) || translated.includes(code))
 
 // Line breaks are left out: the game spreads a shorter reply over its message lines.
 export const keepsFormatting = (
   source: string,
   translated: string,
   formatting: TranslationSettings['formatting'],
-) =>
-  !formatting.rejectBrokenFormatting ||
-  formattingProblems(source, translated, { ...formatting, preserveLineBreaks: false }).length === 0
+) => {
+  if (!formatting.rejectBrokenFormatting) {
+    return true
+  }
+
+  const keepsCodes =
+    !formatting.preserveControlCodes ||
+    (keepsNameTag(source, translated) && keepsSizeCodes(source, translated))
+
+  return (
+    keepsCodes &&
+    formattingProblems(source, translated, { ...formatting, preserveLineBreaks: false }).length ===
+      0
+  )
+}
 
 export const fencedJson = (reply: string) =>
   (/```(?:json)?\s*([\s\S]*?)```/.exec(reply)?.[1] ?? reply).trim()
@@ -77,32 +104,101 @@ const decodeReply = Schema.decodeUnknownEffect(
 
 const hasCjk = (text: string) => /[぀-ヿ一-鿿]/.test(text)
 
-export const parseReply = Effect.fnUntraced(function* (
+const isUntranslated = (source: string, text: string, settings: TranslationSettings) =>
+  text === source && hasCjk(source) && !/japanese|chinese|korean/i.test(settings.targetLanguage)
+
+const acceptedTranslations = (
+  batch: ReadonlyArray<TranslationItem>,
+  settings: TranslationSettings,
+  replyOf: (index: number) => unknown,
+) =>
+  new Map(
+    batch.flatMap((item, index) => {
+      const reply = replyOf(index)
+
+      if (!Predicate.isString(reply) || reply.trim() === '') {
+        return []
+      }
+
+      const text = restoreEdgeCodes(item.src, reply)
+
+      return isUntranslated(item.src, text, settings) ? [] : [[item.id, text] as const]
+    }),
+  )
+
+export const parseJsonReply = Effect.fnUntraced(function* (
   reply: string,
   batch: ReadonlyArray<TranslationItem>,
   settings: TranslationSettings,
 ) {
   const values = yield* decodeReply(fencedJson(reply))
-  const translations = new Map<string, string>()
 
-  for (const [index, item] of batch.entries()) {
-    const reply = values[String(index + 1)]
+  return acceptedTranslations(batch, settings, (index) => values[String(index + 1)])
+})
 
-    if (!Predicate.isString(reply) || reply.trim() === '') {
+const withoutEchoedTag = (item: TranslationItem, text: string) => {
+  const tag = `${lineTag(item.context)}|`
+
+  return text.startsWith(tag) ? text.slice(tag.length) : text
+}
+
+const printedCode = /\\[NPV]\[\d+\]$/i
+
+const startsMidSentence = (source: string) => {
+  const removed = source.slice(0, source.indexOf(promptTextOf(source)))
+
+  return printedCode.test(removed)
+}
+
+const cleanLine = (item: TranslationItem, line: string) => {
+  const text = withoutEchoedTag(item, line)
+    .trimEnd()
+    .replaceAll(lineBreak, item.src.includes('\r\n') ? '\r\n' : '\n')
+
+  return /^\s/.test(item.src) || startsMidSentence(item.src) ? text : text.trimStart()
+}
+
+export const hasNumberedLines = (reply: string) => /^\s*\d+\s*\|/m.test(reply)
+
+/** Reads a numbered reply. A reply that was cut off loses only its unfinished last line. */
+export const parseNumberedReply = (
+  reply: { readonly text: string; readonly truncated?: boolean | undefined },
+  batch: ReadonlyArray<TranslationItem>,
+  settings: TranslationSettings,
+) => {
+  const found = new Map<number, string>()
+  let open: number | undefined
+
+  for (const line of reply.text.split(/\r?\n/)) {
+    const [, number, text] = /^\s*(\d+)\s*\|(.*)$/.exec(line) ?? []
+
+    if (number !== undefined && text !== undefined) {
+      open = Number(number) - 1
+      found.set(open, text)
       continue
     }
 
-    const value = restoreEdgeCodes(item.src, reply)
+    const started = open === undefined ? undefined : found.get(open)
 
-    const untranslated =
-      value === item.src &&
-      hasCjk(item.src) &&
-      !/japanese|chinese|korean/i.test(settings.targetLanguage)
-
-    if (!untranslated) {
-      translations.set(item.id, value)
+    if (
+      open !== undefined &&
+      started !== undefined &&
+      batch[open]?.src.includes('\n') === true &&
+      line.trim() !== '' &&
+      !line.startsWith('```')
+    ) {
+      found.set(open, `${started}${lineBreak}${line}`)
     }
   }
 
-  return translations
-})
+  if (reply.truncated === true && open !== undefined) {
+    found.delete(open)
+  }
+
+  return acceptedTranslations(batch, settings, (index) => {
+    const item = batch[index]
+    const line = found.get(index)
+
+    return item === undefined || line === undefined ? undefined : cleanLine(item, line)
+  })
+}
