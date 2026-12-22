@@ -62,6 +62,8 @@ const setup = Effect.fn(function* (
     freeBytes?: number
     /** Makes the worker warm up and hold the warm-up until this file exists. */
     warmUntil?: string
+    /** Makes the worker start but never get ready. */
+    silentWorker?: boolean
   } = {},
 ) {
   const fs = yield* FileSystem.FileSystem
@@ -126,7 +128,7 @@ const setup = Effect.fn(function* (
     () => ({
       command: process.execPath,
       args: [fakeWorker],
-      env: warmEnv,
+      env: { ...warmEnv, ...(options.silentWorker === true ? { FAKE_SILENT: '1' } : {}) },
       warm: options.warmUntil !== undefined,
     }),
     { idle: '1 minute' },
@@ -461,4 +463,59 @@ describe('recentPages', () => {
       { name: '6.jpg', status: 'pending' },
     ])
   })
+
+  it.live('cancels a run whose worker is still starting', () =>
+    Effect.gen(function* () {
+      const { client, folder, settle, withPreset } = yield* setup({ silentWorker: true })
+
+      yield* withPreset()
+
+      const runId = yield* client.startMangaRun({ folder })
+
+      yield* client.watchMangaRuntime().pipe(
+        Stream.filter((state) => state.status === 'starting'),
+        Stream.runHead,
+      )
+
+      yield* client.cancelMangaRun({ runId })
+
+      expect((yield* settle(runId).pipe(Effect.timeout('10 seconds'))).status).toBe('cancelled')
+
+      const again = yield* client.startMangaRun({ folder })
+
+      yield* client.cancelMangaRun({ runId: again })
+
+      expect((yield* settle(again).pipe(Effect.timeout('10 seconds'))).status).toBe('cancelled')
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+
+  it.live('keeps the translations Wenbu 0.8 made and reads the one chapter there is', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const { client, root, requests, settle, withPreset } = yield* setup()
+      const series = path.join(root, 'series')
+      const earlier = path.join(series, 'translated', 'Chapter 1')
+
+      yield* withPreset()
+      yield* fs.makeDirectory(earlier, { recursive: true })
+      yield* fs.makeDirectory(path.join(series, 'Chapter 1'))
+      yield* fs.writeFileString(path.join(series, 'Chapter 1', '1.jpg'), '')
+      yield* fs.writeFileString(path.join(earlier, '1.jpg'), 'EN')
+
+      const run = yield* settle(yield* client.startMangaRun({ folder: series }))
+
+      expect(run).toMatchObject({
+        status: 'translated',
+        readFolder: path.join(series, 'Chapter 1'),
+        pages: { total: 1, skipped: 1 },
+      })
+
+      expect(yield* Ref.get(requests)).toHaveLength(0)
+
+      expect(yield* fs.readFileString(path.join(series, 'Chapter 1', 'translated', '1.jpg'))).toBe(
+        'EN',
+      )
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
 })

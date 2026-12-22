@@ -9,14 +9,18 @@ export interface MangaFolders {
   readonly screenAi: Option.Option<string>
 }
 
-const fontOptions = (settings: MangaSettings, folders: MangaFolders, path: Path.Path) =>
-  bundledFonts.some((font) => font === settings.font)
-    ? { font_dir: path.join(folders.resources, 'fonts', settings.font) }
+// A single bubble can use an installed font even when the gallery's own font ships with Wenbu.
+const fontOptions = (settings: MangaSettings, folders: MangaFolders, path: Path.Path) => {
+  const font_cache = path.join(folders.dataDir, 'manga-fonts')
+
+  return bundledFonts.some((font) => font === settings.font)
+    ? { font_dir: path.join(folders.resources, 'fonts', settings.font), font_cache }
     : {
         font_dir: path.join(folders.resources, 'fonts', bundledFonts[0]),
         font_family: settings.font,
-        font_cache: path.join(folders.dataDir, 'manga-fonts'),
+        font_cache,
       }
+}
 
 export const workerOptions = Effect.fn('MangaOptions.workerOptions')(function* (
   settings: MangaSettings,

@@ -6,6 +6,8 @@ export interface MangaPage {
   readonly output: string
   readonly name: string
   readonly translated: boolean
+  /** Its translation where Wenbu 0.8 kept it: in one folder for all chapters. */
+  readonly earlier?: string
 }
 
 const pageExtensions = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp'])
@@ -85,7 +87,7 @@ export const listPages = Effect.fn('MangaPages.listPages')(function* (
     .toSorted((left, right) => naturally.compare(left, right))
 
   // Each subfolder is its own gallery, so its translations go beside its own pages.
-  const pages = yield* Effect.forEach(names, (name) =>
+  const pages: ReadonlyArray<MangaPage> = yield* Effect.forEach(names, (name) =>
     Effect.gen(function* () {
       const extension = path.extname(name).toLowerCase()
       const stem = path.basename(name, path.extname(name))
@@ -97,9 +99,17 @@ export const listPages = Effect.fn('MangaPages.listPages')(function* (
         `${stem}${outputExtension(extension, settings.outputFormat)}`,
       )
 
-      const translated = yield* Effect.orElseSucceed(fs.exists(output), () => false)
+      const earlier = path.join(outputFolder, path.dirname(name), path.basename(output))
+      const exists = (file: string) => Effect.orElseSucceed(fs.exists(file), () => false)
+      const page = { source: path.join(folder, name), output, name }
 
-      return { source: path.join(folder, name), output, name, translated } satisfies MangaPage
+      if (yield* exists(output)) {
+        return { ...page, translated: true }
+      }
+
+      return (yield* exists(earlier))
+        ? { ...page, translated: true, earlier }
+        : { ...page, translated: false }
     }),
   )
 

@@ -591,7 +591,7 @@ function Workspace({
     a: () => (empty ? undefined : pickTool('add')),
     h: () => pickTool(tool === 'pan' ? 'select' : 'pan'),
     b: () => (layered ? pickTool('brush') : undefined),
-    s: () => (empty ? startScan() : undefined),
+    s: () => (page?.blocks.length === 0 && page.running === undefined ? startScan() : undefined),
     m: () => merge(),
     M: () =>
       selectedLine === undefined || selectedLine.length < 2

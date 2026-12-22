@@ -423,6 +423,7 @@ export const makeMangaImageTranslator = Effect.gen(function* () {
           Done: () => Effect.void,
         }),
       ),
+      Effect.onInterrupt(() => handle.cancel),
     )
 
     if (problem !== undefined) {

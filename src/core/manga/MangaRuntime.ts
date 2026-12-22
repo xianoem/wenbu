@@ -1,5 +1,5 @@
 import {
-  type Cause,
+  Cause,
   Config,
   Context,
   Data,
@@ -235,6 +235,12 @@ interface Worker {
 
 const failed = (message: string) => new MangaError({ reason: 'failed', message })
 
+const stateAfter = (cause: Cause.Cause<MangaError>): MangaRuntimeState =>
+  Option.match(Cause.findErrorOption(cause), {
+    onNone: () => ({ status: 'stopped' }),
+    onSome: (error) => ({ status: 'failed', message: error.message }),
+  })
+
 export interface RuntimeOptions {
   /** How long an unused worker stays up. */
   readonly idle: Duration.Input
@@ -324,10 +330,7 @@ export class MangaRuntime extends Context.Service<
             }),
           )
 
-        const startWorker = Effect.fnUntraced(function* (spec: MangaWorker) {
-          yield* setState({ status: 'starting' })
-
-          const scope = yield* Scope.make()
+        const connect = Effect.fnUntraced(function* (spec: MangaWorker, scope: Scope.Closeable) {
           const ready = yield* Deferred.make<void, MangaError>()
           const warmed = yield* Deferred.make<void>()
           const runs = yield* Ref.make<Option.Option<ActiveRun>>(Option.none())
@@ -336,10 +339,7 @@ export class MangaRuntime extends Context.Service<
             ReadonlyMap<number, Deferred.Deferred<unknown, MangaError>>
           >(new Map())
 
-          const connection = yield* launch(spec).pipe(
-            Scope.provide(scope),
-            Effect.tapError(() => Scope.close(scope, Exit.void)),
-          )
+          const connection = yield* launch(spec).pipe(Scope.provide(scope))
 
           const route = (line: WorkerLine) =>
             Effect.gen(function* () {
@@ -487,7 +487,6 @@ export class MangaRuntime extends Context.Service<
               duration: '3 minutes',
               orElse: () => Effect.fail(failed('The manga worker took too long to start.')),
             }),
-            Effect.tapError(() => Scope.close(scope, Exit.void)),
           )
 
           const worker: Worker = {
@@ -511,6 +510,18 @@ export class MangaRuntime extends Context.Service<
           }
 
           return worker
+        })
+
+        const startWorker = Effect.fnUntraced(function* (spec: MangaWorker) {
+          yield* setState({ status: 'starting' })
+
+          const scope = yield* Scope.make()
+
+          return yield* connect(spec, scope).pipe(
+            Effect.onError((cause) =>
+              Effect.andThen(Scope.close(scope, Exit.void), setState(stateAfter(cause))),
+            ),
+          )
         })
 
         const workerFor = Effect.fnUntraced(function* (spec: MangaWorker) {
@@ -548,9 +559,10 @@ export class MangaRuntime extends Context.Service<
           }
 
           yield* turn.take(1)
-          yield* cancelIdle
 
-          const worker = yield* workerFor(spec).pipe(Effect.onError(() => turn.release(1)))
+          const worker = yield* Effect.andThen(cancelIdle, workerFor(spec)).pipe(
+            Effect.onError(() => turn.release(1)),
+          )
 
           const id = `run-${yield* Ref.updateAndGet(runCount, (count) => count + 1)}`
           const events = yield* Queue.unbounded<RunEvent, Cause.Done>()

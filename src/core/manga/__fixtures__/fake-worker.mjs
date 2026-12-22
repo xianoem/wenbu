@@ -3,7 +3,7 @@
 // Editor operations answer at once: a scan finds two lines, clean and render write their output,
 // breaks offers one layout, and a source with "broken" in its name fails. A warm message is written to
 // FAKE_WARM_FILE and answered as done; with FAKE_WARM_RELEASE it reports one of three shapes done and
-// reports the second and finishes only once that file exists.
+// reports the second and finishes only once that file exists. With FAKE_SILENT it never gets ready.
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -13,7 +13,9 @@ const waiting = new Map()
 let nextId = 0
 let cancelled = false
 
-send({ event: 'ready', protocol: Number(process.env.FAKE_PROTOCOL ?? 2) })
+if (process.env.FAKE_SILENT === undefined) {
+  send({ event: 'ready', protocol: Number(process.env.FAKE_PROTOCOL ?? 2) })
+}
 
 const translate = (run, page, texts) =>
   new Promise((resolve) => {

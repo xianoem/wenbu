@@ -5,6 +5,7 @@ import {
   Crypto,
   DateTime,
   Effect,
+  Fiber,
   FiberHandle,
   FileSystem,
   Option,
@@ -289,6 +290,26 @@ export const MangaRpcLive = MangaRpc.toLayer(
 
     const pagesOf = (folder: string, settings: MangaSettings) =>
       listPages(folder.trim(), settings).pipe(Effect.provideContext(files))
+
+    /** Copies translations from where Wenbu 0.8 kept them, so Galleries finds them too. */
+    const bringOver = Effect.fnUntraced(function* (pages: ReadonlyArray<MangaPage>) {
+      const { dirname } = Context.get(files, Path.Path)
+
+      for (const page of pages) {
+        if (page.earlier !== undefined) {
+          yield* fs.makeDirectory(dirname(page.output), { recursive: true }).pipe(
+            Effect.andThen(fs.copyFile(page.earlier, page.output)),
+            Effect.mapError(
+              () =>
+                new MangaError({
+                  reason: 'failed',
+                  message: `The earlier translation of ${page.name} could not be copied.`,
+                }),
+            ),
+          )
+        }
+      }
+    })
 
     const translateLines = (
       settings: MangaSettings,
@@ -665,13 +686,19 @@ export const MangaRpcLive = MangaRpc.toLayer(
 
       yield* disk.ensure(outputFolder, 2 * sourceBytes.reduce((sum, size) => sum + size, 0))
 
-      const firstGallery = Context.get(files, Path.Path).dirname(pages[0]?.source ?? folder)
+      if (settings.existingPages === 'skip') {
+        yield* bringOver(pages)
+      }
+
+      const path = Context.get(files, Path.Path)
+      const firstGallery = path.dirname(pages[0]?.source ?? folder)
+      const inSubfolder = path.resolve(firstGallery) !== path.resolve(folder.trim())
 
       const run = MangaRun.make({
         id: yield* Effect.orDie(crypto.randomUUIDv7()),
         folder: folder.trim(),
         outputFolder,
-        ...(outputFolder === folder.trim() ? { readFolder: firstGallery } : {}),
+        ...(inSubfolder ? { readFolder: firstGallery } : {}),
         status: 'running',
         startedAt: yield* now,
         presetName: `${preset.presetName} · ${preset.modelName}`,
@@ -756,8 +783,19 @@ export const MangaRpcLive = MangaRpc.toLayer(
       const current = (yield* SubscriptionRef.get(runs)).find((run) => run.id === runId)
       const run = yield* SubscriptionRef.get(handle)
 
-      if (current?.status === 'running' && Option.isSome(run)) {
-        yield* run.value.cancel
+      if (current?.status !== 'running') {
+        return
+      }
+
+      if (Option.isSome(run)) {
+        return yield* run.value.cancel
+      }
+
+      const starting = yield* FiberHandle.get(active)
+
+      if (Option.isSome(starting)) {
+        yield* Fiber.interrupt(starting.value)
+        yield* finish(runId, { status: 'cancelled' })
       }
     })
 

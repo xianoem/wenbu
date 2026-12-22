@@ -560,19 +560,18 @@ function Stage({
 
   useEffect(() => {
     latest.current = reading
+  })
 
+  useEffect(() => {
     const timer = window.setTimeout(() => {
-      void save({ payload: latest.current })
+      const { folder } = gallery
 
-      setViewer({
-        folder: gallery.folder,
-        page: latest.current.page,
-        version: latest.current.version,
-      })
+      void save({ payload: { folder, page, version, direction, shiftSpread: shifted, layout } })
+      setViewer({ folder, page, version })
     }, saveAfterMs)
 
     return () => window.clearTimeout(timer)
-  })
+  }, [gallery, page, version, direction, shifted, layout, save, setViewer])
 
   useEffect(
     () => () => {

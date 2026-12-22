@@ -246,6 +246,28 @@ const statusAfter = (
   return { status: block.status === 'approved' ? 'approved' : 'draft', error: null }
 }
 
+const readingStopped = 'Reading was interrupted. Draw the box again.'
+
+const isWaiting = (block: StoredBlock) =>
+  block.status === 'reading' || block.status === 'translating'
+
+/** A block saved while Wenbu worked on it, with what that work has since given it. */
+const settled = (block: StoredBlock, now: StoredBlock | undefined): StoredBlock => {
+  if (!isWaiting(block)) {
+    return block
+  }
+
+  if (now !== undefined) {
+    const { source, romaji, translation, status, error } = now
+
+    return { ...block, source, romaji, translation, status, error }
+  }
+
+  return block.status === 'reading'
+    ? { ...block, status: 'failed', error: readingStopped }
+    : { ...block, status: 'draft' }
+}
+
 const fontOf = (font: string | undefined, fontFolder: (font: string) => string) => {
   if (font === undefined) {
     return {}
@@ -1405,7 +1427,13 @@ export const MangaEditorRpcLive = MangaEditorRpc.toLayer(
           : { undo: [...history.undo, now], redo: history.redo.slice(0, -1) },
       )
 
-      yield* store.replacePage(gallery.folder, payload.page, saved.blocks)
+      const current = new Map(now.blocks.map((block) => [block.id, block]))
+
+      yield* store.replacePage(
+        gallery.folder,
+        payload.page,
+        saved.blocks.map((block) => settled(block, current.get(block.id))),
+      )
 
       if (saved.cleaned !== undefined) {
         const paths = pathsOf(gallery, yield* pageOf(gallery, payload.page))

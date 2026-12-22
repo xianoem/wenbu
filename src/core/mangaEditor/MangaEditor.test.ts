@@ -3,6 +3,7 @@ import * as NodeServices from '@effect/platform-node/NodeServices'
 import { describe, expect, it } from '@effect/vitest'
 import {
   ConfigProvider,
+  Deferred,
   Effect,
   FileSystem,
   Layer,
@@ -89,7 +90,9 @@ const drawnText: OcrResult = {
   ],
 }
 
-const setup = Effect.fn(function* (options: { readonly preset?: string } = {}) {
+const setup = Effect.fn(function* (
+  options: { readonly preset?: string; readonly beforeReading?: Effect.Effect<void> } = {},
+) {
   const fs = yield* FileSystem.FileSystem
   const path = yield* Path.Path
   const root = yield* fs.makeTempDirectoryScoped()
@@ -134,7 +137,7 @@ const setup = Effect.fn(function* (options: { readonly preset?: string } = {}) {
   })
 
   const screenAi = Layer.succeed(ScreenAiOcr)({
-    recognize: () => Effect.succeed(drawnText),
+    recognize: () => Effect.as(options.beforeReading ?? Effect.void, drawnText),
     stop: Effect.void,
   })
 
@@ -349,6 +352,49 @@ describe('MangaEditor', () => {
       ])
 
       expect(first(state).blocks[1]).toMatchObject({ origin: 'drawn', translation: 'EN ドキドキ' })
+    }),
+  )
+
+  test(
+    'keeps what was read when undoing an edit made while a box was being read',
+    Effect.gen(function* () {
+      const read = yield* Deferred.make<void>()
+      const { client, folder, until } = yield* setup({ beforeReading: Deferred.await(read) })
+
+      yield* client.scanMangaEditorPage({ folder, page, translate: true })
+
+      const scanned = yield* until((state) => first(state).done.includes('translate'))
+
+      const id = yield* client.addMangaEditorBlock({
+        folder,
+        page,
+        box: { x: 20, y: 80, width: 30, height: 30 },
+        image: { width: 1, height: 1, pixels: new Uint8Array(4) },
+      })
+
+      const drawn = (state: MangaEditorState) =>
+        first(state).blocks.find((block) => block.id === id)
+
+      expect(drawn(yield* until((state) => drawn(state) !== undefined))?.status).toBe('reading')
+
+      yield* client.updateMangaEditorLine({
+        folder,
+        page,
+        id: first(scanned).blocks[0]?.id ?? '',
+        translation: 'Hey you',
+      })
+
+      yield* Deferred.succeed(read, undefined)
+      yield* until((state) => drawn(state)?.status === 'draft')
+      yield* client.undoMangaEditor({ folder, page })
+
+      const undone = yield* until((state) => first(state).blocks[0]?.translation === 'EN ねえ、')
+
+      expect(drawn(undone)).toMatchObject({
+        status: 'draft',
+        source: 'ドキドキ',
+        translation: 'EN ドキドキ',
+      })
     }),
   )
 

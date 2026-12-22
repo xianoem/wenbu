@@ -25,6 +25,15 @@ describe('workerOptions', () => {
     }),
   )
 
+  it.effect('always gives a folder for the installed fonts single bubbles may use', () =>
+    Effect.gen(function* () {
+      const options = yield* optionsWith(Option.none())
+
+      expect(options).not.toHaveProperty('font_family')
+      expect(options['font_cache']).toContain('manga-fonts')
+    }),
+  )
+
   it.effect('leaves Screen AI out when it is not installed', () =>
     Effect.gen(function* () {
       const options = yield* optionsWith(Option.none())

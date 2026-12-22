@@ -2,6 +2,7 @@ import { fileURLToPath } from 'node:url'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import { describe, expect, it } from '@effect/vitest'
 import {
+  Deferred,
   type Duration,
   Effect,
   Fiber,
@@ -9,6 +10,7 @@ import {
   Layer,
   Option,
   Path,
+  Ref,
   Schema,
   Stream,
 } from 'effect'
@@ -148,12 +150,49 @@ describe('MangaRuntime', () => {
     }).pipe(Effect.provide(runtimeWith())),
   )
 
+  it.live('stops the worker when starting it is interrupted', () =>
+    Effect.gen(function* () {
+      const launched = yield* Deferred.make<void>()
+      const closed = yield* Ref.make(false)
+
+      const layer = MangaRuntime.layerWith(
+        () =>
+          Effect.addFinalizer(() => Ref.set(closed, true)).pipe(
+            Effect.andThen(Deferred.succeed(launched, undefined)),
+            Effect.as({
+              lines: Stream.never,
+              send: () => Effect.void,
+              output: Effect.succeed(''),
+              pid: undefined,
+              warm: false,
+            }),
+          ),
+        { idle: '1 minute' },
+      )
+
+      yield* Effect.gen(function* () {
+        const runtime = yield* MangaRuntime
+        const starting = yield* Effect.forkScoped(runtime.run(plugin, { options: {}, pages }))
+
+        yield* Deferred.await(launched)
+        yield* Fiber.interrupt(starting)
+
+        expect(yield* Ref.get(closed)).toBe(true)
+        expect(yield* Stream.runHead(runtime.state)).toEqual(Option.some({ status: 'stopped' }))
+      }).pipe(Effect.provide(layer))
+    }).pipe(Effect.scoped),
+  )
+
   it.effect('refuses a worker from another Wenbu version', () =>
     Effect.gen(function* () {
       const runtime = yield* MangaRuntime
       const error = yield* Effect.flip(runtime.run(plugin, { options: {}, pages }))
 
       expect(error.message).toContain('another Wenbu version')
+
+      expect(yield* Stream.runHead(runtime.state)).toEqual(
+        Option.some({ status: 'failed', message: error.message }),
+      )
     }).pipe(Effect.provide(runtimeWith({ FAKE_PROTOCOL: '1' }))),
   )
 
