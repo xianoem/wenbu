@@ -1,18 +1,7 @@
 import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
 import * as NodeHttpClient from '@effect/platform-node/NodeHttpClient'
 import * as NodeServices from '@effect/platform-node/NodeServices'
-import {
-  Cause,
-  Config,
-  Effect,
-  Layer,
-  Option,
-  Path,
-  Queue,
-  References,
-  Schema,
-  Stream,
-} from 'effect'
+import { Cause, Config, Effect, Layer, Option, Queue, References, Schema, Stream } from 'effect'
 import { KeyValueStore } from 'effect/persistence'
 import { FetchHttpClient } from 'effect/http'
 import { RpcServer } from 'effect/rpc'
@@ -37,6 +26,8 @@ import type { SubtitleState, SubtitleStatus } from '#contract/Subtitles'
 import { WenbuRpc } from '#contract/WenbuRpc'
 import { AppearanceLive } from './appearance/Appearance'
 import { Background, BackgroundRpcLive } from './background/Background'
+import { backupOptions, BackupsRpcLive } from './backups/Backups'
+import { prepareDatabase } from './backups/PrepareDatabase'
 import { DashboardRpcLive } from './dashboard/Dashboard'
 import { DetailsRpcLive } from './details/Details'
 import { DetailsStore } from './details/DetailsStore'
@@ -146,10 +137,11 @@ const WindowPortsLive = Layer.unwrap(
 
 const DatabaseLive = Layer.unwrap(
   Effect.gen(function* () {
-    const dataDir = yield* Config.String('WENBU_DATA_DIR')
-    const path = yield* Path.Path
+    const options = yield* backupOptions
 
-    return Database.layer(path.join(dataDir, 'wenbu.sqlite'))
+    yield* prepareDatabase(options)
+
+    return Database.layer(options.filename)
   }),
 )
 
@@ -600,6 +592,7 @@ const CoreLive = RpcServer.layer(WenbuRpc).pipe(
     NovelsLive,
     QuickTranslateLive,
     UpdatesLive,
+    BackupsRpcLive,
     RpcLoggingLive,
   ]),
   Layer.provide(DiskSpace.layer),

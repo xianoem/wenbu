@@ -1,4 +1,5 @@
 import { Cause, Exit, Option, Schema } from 'effect'
+import { BackupsError } from '#contract/Backups'
 import { DetailsError } from '#contract/Details'
 import { DownloadError } from '#contract/Downloads'
 import { GalleriesError } from '#contract/Galleries'
@@ -20,6 +21,7 @@ export interface FormError {
 
 const isUserError = Schema.is(
   Schema.Union([
+    BackupsError,
     LlmSettingsError,
     LibraryError,
     TranslationError,

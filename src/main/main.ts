@@ -164,6 +164,7 @@ const startCore = (credentialKey: CredentialKey, run: number) => {
     env: {
       ...process.env,
       WENBU_DATA_DIR: app.getPath('userData'),
+      WENBU_DOCUMENTS_DIR: app.getPath('documents'),
       WENBU_LOG_DIR: log.folder,
       WENBU_CORE_RUN: String(run),
       WENBU_APP_VERSION: versionLabel(),

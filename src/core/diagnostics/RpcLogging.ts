@@ -1,5 +1,6 @@
 import { Cause, Clock, Effect, Exit, Layer, Option } from 'effect'
 import { AppearanceRpc } from '#contract/Appearance'
+import { BackupsRpc } from '#contract/Backups'
 import { DetectionsRpc } from '#contract/Detections'
 import { DiagnosticsRpc, RpcLogging } from '#contract/Diagnostics'
 import { DownloadsRpc } from '#contract/Downloads'
@@ -31,6 +32,7 @@ const featureGroups: ReadonlyArray<readonly [Group, string]> = [
   [GalleriesRpc, 'galleries'],
   [SubtitlesRpc, 'subtitles'],
   [DiagnosticsRpc, 'diagnostics'],
+  [BackupsRpc, 'backups'],
 ]
 
 const featureOfRpc = new Map(

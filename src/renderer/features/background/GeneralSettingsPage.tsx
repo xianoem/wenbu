@@ -8,6 +8,7 @@ import {
   detectionSettingsKeys,
   saveDetectionSettingsAtom,
 } from '../detections/detections'
+import { BackupsCard } from '../backups/BackupsCard'
 import { useDetectionsAvailable } from '../detections/hooks/useDetectionsAvailable'
 import { QuickTranslateSettings } from '../quicktranslate/QuickTranslateSettings'
 import { Segmented } from '../settings/components/Segmented'
@@ -66,6 +67,8 @@ function BackgroundForm({
 
   return (
     <div className="mt-7 flex flex-col gap-5">
+      <BackupsCard />
+
       <SettingsCard
         title="Background"
         description="What happens when you close the window, and how Wenbu starts."

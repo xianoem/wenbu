@@ -1,5 +1,6 @@
 import { AppearanceRpc } from './Appearance'
 import { BackgroundRpc } from './Background'
+import { BackupsRpc } from './Backups'
 import { DashboardRpc } from './Dashboard'
 import { DetailsRpc } from './Details'
 import { DetectionsRpc } from './Detections'
@@ -49,4 +50,5 @@ export const WenbuRpc = AppearanceRpc.merge(
   NovelsRpc,
   UpdatesRpc,
   QuickTranslateRpc,
+  BackupsRpc,
 ).middleware(RpcLogging)
