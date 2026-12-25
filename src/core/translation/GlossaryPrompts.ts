@@ -13,6 +13,7 @@ import {
   type SpeakerIndex,
   speakerLimit,
 } from './GlossaryMaterial'
+import type { EarlierLines } from './Scenes'
 import { encodeJson } from './TranslationShared'
 
 export const preparationSystem = 'You prepare glossaries for translating games.'
@@ -252,17 +253,19 @@ export const glossaryBatchPrompt = (
   settings: TranslationSettings,
   batch: ReadonlyArray<TranslationItem>,
   requests: GlossaryRequests,
+  earlier?: EarlierLines,
 ) => {
-  const entries = requests.entriesFor(batch)
+  const shown = [...batch, ...[...(earlier?.values() ?? [])].flat()]
+  const entries = requests.entriesFor(shown)
 
-  if (entries.length === 0 && batch.every((item) => requests.speakerOf(item) === undefined)) {
-    return batchPrompt(settings, batch)
+  if (entries.length === 0 && shown.every((item) => requests.speakerOf(item) === undefined)) {
+    return batchPrompt(settings, batch, earlier)
   }
 
   return [
-    ...instructionsOf(settings),
+    ...instructionsOf(settings, earlier),
     glossaryGuide,
     ...(entries.length === 0 ? [] : [glossaryText(entries)]),
-    numberedLines(batch, (item) => requests.speakerOf(item) ?? lineTag(item.context)),
+    numberedLines(batch, (item) => requests.speakerOf(item) ?? lineTag(item.context), earlier),
   ].join('\n\n')
 }

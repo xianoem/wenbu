@@ -12,6 +12,7 @@ import type { Game } from '#contract/Library'
 import type { ModelPrice } from '#contract/Llm'
 import type { TextEntry, TranslationItem } from '../rpgmaker/TextEntries'
 import { billedTokens, costOf, estimateCost } from './CostEstimate'
+import { earlierLinesIn, type EarlierLinesOf } from './Scenes'
 import {
   collectMaterial,
   type GlossaryMaterial,
@@ -423,6 +424,7 @@ export const makeGameGlossary = Effect.fnUntraced(function* (shared: Translation
     material: GlossaryMaterial,
     glossary: ReadonlyArray<GameGlossaryEntry>,
     items: ReadonlyArray<TranslationItem>,
+    earlierLinesOf: EarlierLinesOf,
   ): GlossaryRun => {
     const index = speakerIndex(material, glossary)
     const requests = makeGlossaryRequests(glossary, index)
@@ -431,7 +433,7 @@ export const makeGameGlossary = Effect.fnUntraced(function* (shared: Translation
     return {
       items: splitBySpeaker(items, speakerOf),
       speakerOf,
-      promptOf: (batch) => glossaryBatchPrompt(settings, batch, requests),
+      promptOf: (batch) => glossaryBatchPrompt(settings, batch, requests, earlierLinesOf(batch)),
     }
   }
 
@@ -489,7 +491,7 @@ export const makeGameGlossary = Effect.fnUntraced(function* (shared: Translation
 
     if (stored.preparedAt !== undefined) {
       return {
-        run: runWith(settings, material, stored.entries, items),
+        run: runWith(settings, material, stored.entries, items, earlierLinesIn(entries)),
         glossary: stored.entries,
         prepared: undefined,
       }
@@ -512,7 +514,7 @@ export const makeGameGlossary = Effect.fnUntraced(function* (shared: Translation
     )
 
     return {
-      run: runWith(settings, material, prepared.glossary, items),
+      run: runWith(settings, material, prepared.glossary, items, earlierLinesIn(entries)),
       glossary: prepared.glossary,
       prepared: prepared.usage,
     }
@@ -531,7 +533,7 @@ export const makeGameGlossary = Effect.fnUntraced(function* (shared: Translation
     const prepared = stored.preparedAt !== undefined
 
     const glossary = prepared ? stored.entries : provisionalGlossary(material, entries)
-    const run = runWith(settings, material, glossary, items)
+    const run = runWith(settings, material, glossary, items, earlierLinesIn(entries))
     const withGlossary = estimateCost(settings, run.items, price, run.promptOf)
 
     const prepare = prepared
@@ -565,6 +567,7 @@ export const makeGameGlossary = Effect.fnUntraced(function* (shared: Translation
     game: Game,
     settings: TranslationSettings,
     item: TranslationItem,
+    earlierLinesOf: EarlierLinesOf,
   ) {
     const stored = yield* read(game.id)
 
@@ -574,7 +577,7 @@ export const makeGameGlossary = Effect.fnUntraced(function* (shared: Translation
 
     const material = yield* materialOf(game)
 
-    return runWith(settings, material, stored.entries, [item]).promptOf([item])
+    return runWith(settings, material, stored.entries, [item], earlierLinesOf).promptOf([item])
   })
 
   return {

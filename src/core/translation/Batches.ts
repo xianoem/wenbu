@@ -4,6 +4,7 @@ import { formattingProblems } from '../rpgmaker/ApplyTranslations'
 import { promptTextOf, restoreEdgeCodes } from '../rpgmaker/ControlCodes'
 import { lineTag } from '../rpgmaker/LineTag'
 import type { TranslationItem } from '../rpgmaker/TextEntries'
+import { type EarlierLines, sceneOf } from './Scenes'
 
 export const estimateTokens = (text: string) => {
   const cjk = text.match(/[぀-ヿ一-鿿가-힯]/g)?.length ?? 0
@@ -11,22 +12,55 @@ export const estimateTokens = (text: string) => {
   return Math.ceil(cjk / 2 + (text.length - cjk) / 4)
 }
 
+// Ending at a scene may leave this much of a batch empty; more would mean many more requests.
+const spareShare = 0.4
+
+/** Where to end a full batch: after the last scene that ends near its limit, or else at the limit. */
+const sceneEnd = (costs: ReadonlyArray<number>, scenes: ReadonlyArray<string | undefined>) => {
+  const last = costs.length - 1
+  const total = costs.reduce((sum, cost) => sum + cost, 0)
+  let left = total
+
+  for (let index = last; index > 0; index -= 1) {
+    left -= costs[index] ?? 0
+
+    if (left < total * (1 - spareShare)) {
+      break
+    }
+
+    if (scenes[index] === undefined || scenes[index] !== scenes[index - 1]) {
+      return index
+    }
+  }
+
+  return last
+}
+
 export const batchesOf = (items: ReadonlyArray<TranslationItem>, tokenBudget: number) => {
   const batches: Array<Array<TranslationItem>> = []
+  const limit = Math.max(1, tokenBudget)
   let current: Array<TranslationItem> = []
+  let costs: Array<number> = []
   let tokens = 0
 
   for (const item of items) {
     const cost = estimateTokens(item.src)
 
-    if (tokens + cost > Math.max(1, tokenBudget) && current.length > 0) {
-      batches.push(current)
-      current = []
-      tokens = 0
-    }
-
     current.push(item)
+    costs.push(cost)
     tokens += cost
+
+    while (tokens > limit && current.length > 1) {
+      const end = sceneEnd(
+        costs,
+        current.map((line) => sceneOf(line.entryIds[0] ?? line.id)),
+      )
+
+      batches.push(current.slice(0, end))
+      current = current.slice(end)
+      costs = costs.slice(end)
+      tokens = costs.reduce((sum, next) => sum + next, 0)
+    }
   }
 
   if (current.length > 0) {
@@ -40,29 +74,48 @@ export const systemPrompt = 'You are a careful game localization assistant.'
 
 const lineBreak = '⏎'
 
+const noEarlierLines: EarlierLines = new Map()
+
 export const lineBreakRule = `${lineBreak} is a line break inside a text.`
 
-export const instructionsOf = (settings: TranslationSettings) => [
+const earlierRule =
+  'Lines that start with - instead of a number were said just before in the game. They only show what is going on: do not translate them or repeat them.'
+
+export const instructionsOf = (
+  settings: TranslationSettings,
+  earlier: EarlierLines = noEarlierLines,
+) => [
   `Detect the language of the game text, then translate it into ${settings.targetLanguage}.`,
   'Each line is number|tag|text, in the order of the game. The tag says who speaks or what the text is, and is empty when that is not known.',
   'Reply with one line for each number, written as number|translation, and nothing else.',
   `Keep control codes (like \\C[2], \\N[1], \\cself[8] or the \\n<> around a name), placeholders (like %1) and line breaks. ${lineBreakRule}`,
+  ...(earlier.size === 0 ? [] : [earlierRule]),
 ]
 
 export const numberedLines = (
   batch: ReadonlyArray<TranslationItem>,
   tagOf: (item: TranslationItem) => string = (item) => lineTag(item.context),
-) =>
-  batch
-    .map((item, index) => {
-      const text = promptTextOf(item.src).replace(/\r?\n/g, lineBreak)
+  earlier: EarlierLines = noEarlierLines,
+) => {
+  const row = (mark: string, item: TranslationItem) => {
+    const text = promptTextOf(item.src).replace(/\r?\n/g, lineBreak)
 
-      return `${index + 1}|${tagOf(item).replaceAll('|', ' ')}|${text}`
-    })
+    return `${mark}|${tagOf(item).replaceAll('|', ' ')}|${text}`
+  }
+
+  return batch
+    .flatMap((item, index) => [
+      ...(earlier.get(item.id) ?? []).map((line) => row('-', line)),
+      row(String(index + 1), item),
+    ])
     .join('\n')
+}
 
-export const batchPrompt = (settings: TranslationSettings, batch: ReadonlyArray<TranslationItem>) =>
-  [...instructionsOf(settings), numberedLines(batch)].join('\n\n')
+export const batchPrompt = (
+  settings: TranslationSettings,
+  batch: ReadonlyArray<TranslationItem>,
+  earlier: EarlierLines = noEarlierLines,
+) => [...instructionsOf(settings, earlier), numberedLines(batch, undefined, earlier)].join('\n\n')
 
 const nameTag = /\\[A-Za-z]+<[^>]+>/
 
@@ -185,7 +238,8 @@ export const parseNumberedReply = (
       started !== undefined &&
       batch[open]?.src.includes('\n') === true &&
       line.trim() !== '' &&
-      !line.startsWith('```')
+      !line.startsWith('```') &&
+      !/^\s*-\s*\|/.test(line)
     ) {
       found.set(open, `${started}${lineBreak}${line}`)
     }

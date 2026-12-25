@@ -1,6 +1,12 @@
 import { describe, expect, it } from '@effect/vitest'
 import { defaultTranslationSettings } from '#contract/GameTranslation'
-import { batchPrompt, keepsFormatting, parseNumberedReply, systemPrompt } from './Batches'
+import {
+  batchesOf,
+  batchPrompt,
+  keepsFormatting,
+  parseNumberedReply,
+  systemPrompt,
+} from './Batches'
 
 const settings = defaultTranslationSettings
 
@@ -13,6 +19,37 @@ const item = (id: string, src: string, context = 'Map001.json -> Show Text') => 
 
 const read = (text: string, batch: ReadonlyArray<ReturnType<typeof item>>, truncated = false) =>
   Object.fromEntries(parseNumberedReply({ text, truncated }, batch, settings))
+
+describe('batchesOf', () => {
+  const said = (page: number, index: number, src = 'あいうえおかきく') =>
+    item(`Map001.json::/events/1/pages/${page}/list/${index}/parameters/0`, src)
+
+  const idsOf = (batches: ReadonlyArray<ReadonlyArray<{ readonly id: string }>>) =>
+    batches.map((batch) => batch.map(({ id }) => id))
+
+  it('ends a batch at the last scene that fits', () => {
+    const first = Array.from({ length: 7 }, (_, index) => said(0, index))
+    const second = Array.from({ length: 6 }, (_, index) => said(1, index))
+
+    expect(idsOf(batchesOf([...first, ...second], 40))).toEqual(idsOf([first, second]))
+  })
+
+  it('fills a batch when the last scene end would leave it half empty', () => {
+    const first = Array.from({ length: 3 }, (_, index) => said(0, index))
+    const second = Array.from({ length: 10 }, (_, index) => said(1, index))
+    const all = [...first, ...second]
+
+    expect(idsOf(batchesOf(all, 40))).toEqual(idsOf([all.slice(0, 10), all.slice(10)]))
+  })
+
+  it('never goes over the limit and keeps every line in order', () => {
+    const all = Array.from({ length: 200 }, (_, index) => said(Math.floor(index / 7), index))
+    const batches = batchesOf(all, 40)
+
+    expect(batches.flat()).toEqual(all)
+    expect(batches.every((batch) => batch.length <= 10)).toBe(true)
+  })
+})
 
 describe('batchPrompt', () => {
   it('sends numbered lines with a short tag instead of the place in the files', () => {
@@ -44,6 +81,16 @@ describe('batchPrompt', () => {
     )
   })
 
+  it('shows earlier lines without a number and says not to translate them', () => {
+    const line = item('b', 'もう帰ったよ。')
+    const earlier = new Map([['b', [item('a', '姉さんは\nどこ？')]]])
+    const prompt = batchPrompt(settings, [line], earlier)
+
+    expect(prompt).toMatch(/\n-\|\|姉さんは⏎どこ？\n1\|\|もう帰ったよ。$/)
+    expect(prompt).toContain('do not translate')
+    expect(batchPrompt(settings, [line], new Map())).toBe(batchPrompt(settings, [line]))
+  })
+
   it('leaves the codes at the edges of a line out and puts them back', () => {
     const line = item('a', '\\AA[1]\\F1[k1]おはよう。\\FH[OFF]')
 
@@ -65,6 +112,14 @@ describe('parseNumberedReply', () => {
 
   it('accepts a real line break only where the source has one', () => {
     expect(read('1|Yes\nstray\n2|One\nTwo\n3|No', batch)).toEqual({
+      a: 'Yes',
+      b: 'One\nTwo',
+      c: 'No',
+    })
+  })
+
+  it('ignores an earlier line the model repeated', () => {
+    expect(read('-||Hey\n1|Yes\n2|One⏎Two\n-|Rina|Wait\n3|No', batch)).toEqual({
       a: 'Yes',
       b: 'One\nTwo',
       c: 'No',

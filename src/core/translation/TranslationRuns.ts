@@ -55,6 +55,7 @@ import {
 import { batchTokens, costOf, estimateCost, type PromptOf } from './CostEstimate'
 import type { GameGlossaryFlow, PreparationUsage } from './GameGlossaryFlow'
 import { type FinishedLine, reuseFinished } from './ReuseTranslations'
+import { earlierLinesIn } from './Scenes'
 import { diffSources, isOutdated, pendingOf } from './SourceDiff'
 import { makeLedger, type Spend, type SpendLedger } from './SpendLimit'
 import { appliedTranslations } from './TranslationLines'
@@ -820,11 +821,14 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
       return entryIds.length === 0 ? [] : [{ ...item, entryIds }]
     })
 
+    const earlierLinesOf = earlierLinesIn(prepared.entries)
+
     const sending = glossaryOn
       ? yield* glossaryRun(game, settings, prepared.entries, items, ledger, price)
       : {
           items,
-          promptOf: (batch: ReadonlyArray<TranslationItem>) => batchPrompt(settings, batch),
+          promptOf: (batch: ReadonlyArray<TranslationItem>) =>
+            batchPrompt(settings, batch, earlierLinesOf(batch)),
           speakerOf: undefined,
         }
 
@@ -1103,7 +1107,11 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
     })
 
     const { remaining: items } = reuseFinished(wanted, finished)
-    const cost = estimateCost(settings, items, preset.price)
+    const earlierLinesOf = earlierLinesIn(prepared.entries)
+
+    const cost = estimateCost(settings, items, preset.price, (batch) =>
+      batchPrompt(settings, batch, earlierLinesOf(batch)),
+    )
 
     // A failing glossary estimate must not take away the estimate the panel shows today.
     const withGlossary = yield* glossary

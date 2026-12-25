@@ -2207,6 +2207,11 @@ const requestFor = (line: string) =>
     'Each line is number|tag|text, in the order of the game. The tag says who speaks or what the text is, and is empty when that is not known.',
     'Reply with one line for each number, written as number|translation, and nothing else.',
     'Keep control codes (like \\C[2], \\N[1], \\cself[8] or the \\n<> around a name), placeholders (like %1) and line breaks. ⏎ is a line break inside a text.',
+    ...(line.startsWith('-|')
+      ? [
+          'Lines that start with - instead of a number were said just before in the game. They only show what is going on: do not translate them or repeat them.',
+        ]
+      : []),
     line,
   ].join('\n\n')
 
@@ -2215,7 +2220,7 @@ const requestsWithoutGlossary = [
   requestFor('1|currency|G'),
   requestFor('1|game title|魔法の森'),
   requestFor('1|item name|回復薬'),
-  requestFor('1||こんにちは'),
+  requestFor('-||回復薬をちょうだい\n1||こんにちは'),
   requestFor('1||回復薬をちょうだい'),
 ]
 
@@ -2250,6 +2255,31 @@ describe('Game glossary', () => {
       expect(sent.map((request) => request.prompt).toSorted()).toEqual(
         requestsWithoutGlossary.toSorted(),
       )
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  )
+
+  it.live('shows the lines said before when translating one line again', () =>
+    Effect.gen(function* () {
+      const { translation, game, folder, finished } = yield* setup([])
+
+      yield* speakingGame(folder)
+      yield* translation.startTranslation({ gameId: game.id })
+      yield* finished
+
+      const [hello] = (yield* translation.listTranslationLines({
+        gameId: game.id,
+        filter: 'all',
+        query: 'こんにちは',
+        limit: 1,
+      })).lines
+
+      const before = requestsOf(game.id).length
+
+      yield* translation.retranslateLine({ gameId: game.id, entryId: hello?.entryId ?? '' })
+
+      expect(requestsOf(game.id).slice(before)).toMatchObject([
+        { prompt: requestFor('-||回復薬をちょうだい\n1||こんにちは') },
+      ])
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
   )
 
@@ -2300,7 +2330,9 @@ describe('Game glossary', () => {
       expect(asked.at(-2)).toBe('リナ = Lina (Bright and quick.)\n回復薬 = Healing Draught')
       expect(asked.at(-1)).toBe('1|Lina|回復薬をちょうだい')
 
-      expect(promptFor(game.id, 'こんにちは')).toBe(requestFor('1||こんにちは'))
+      expect(promptFor(game.id, 'こんにちは')).toMatch(
+        /\n\n-\|Lina\|回復薬をちょうだい\n1\|\|こんにちは$/,
+      )
 
       const glossary = yield* translation.getGameGlossary({ gameId: game.id })
 

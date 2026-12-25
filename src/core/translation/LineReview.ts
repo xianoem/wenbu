@@ -17,6 +17,7 @@ import {
   systemPrompt,
 } from './Batches'
 import type { GameGlossaryFlow } from './GameGlossaryFlow'
+import { earlierLinesIn } from './Scenes'
 import { failed, readableError, type TranslationShared } from './TranslationShared'
 
 const everyLine = 1_000_000_000
@@ -305,13 +306,21 @@ export const makeLineReview = (shared: TranslationShared, glossary: GameGlossary
 
     const item = { id: entryId, src: line.sourceText, context: line.context, entryIds: [entryId] }
 
+    const earlierLinesOf = earlierLinesIn(
+      (yield* lines.lines(gameId)).map((stored) => ({
+        id: stored.entryId,
+        src: stored.sourceText,
+        context: stored.context,
+      })),
+    )
+
     return yield* askForLine(
       gameId,
       item,
       (settings) =>
         Effect.map(
-          glossary.linePrompt(game, settings, item),
-          (prompt) => prompt ?? batchPrompt(settings, [item]),
+          glossary.linePrompt(game, settings, item, earlierLinesOf),
+          (prompt) => prompt ?? batchPrompt(settings, [item], earlierLinesOf([item])),
         ),
       'The model gave no translation for this line. Try again.',
     )
