@@ -1,5 +1,66 @@
 [
   {
+    "version": "0.11.0",
+    "date": "2026-12-25",
+    "changes": [
+      {
+        "kind": "new",
+        "area": "translation",
+        "text": "Keep RPG Maker conversations together"
+      },
+      {
+        "kind": "new",
+        "area": "app",
+        "text": "Back up Wenbu's data and restore it from General settings"
+      },
+      {
+        "kind": "fixed",
+        "area": "app",
+        "text": "Keep clashing chapters apart and refresh a retried novel chapter"
+      },
+      {
+        "kind": "fixed",
+        "area": "manga",
+        "text": "Make cancel, undo, fonts and earlier translations work"
+      },
+      {
+        "kind": "fixed",
+        "area": "app",
+        "text": "Recover when Screen AI, subtitles or the overlay fail"
+      },
+      {
+        "kind": "fixed",
+        "area": "translation",
+        "text": "Keep game files and translations safe"
+      },
+      {
+        "kind": "fixed",
+        "area": "app",
+        "text": "Recover after the graphics card resets during a run"
+      },
+      {
+        "kind": "fixed",
+        "area": "app",
+        "text": "Stop updates, downloads and renames from losing data"
+      },
+      {
+        "kind": "new",
+        "area": "translation",
+        "text": "Cut the cost of translating a game"
+      },
+      {
+        "kind": "fixed",
+        "area": "app",
+        "text": "Install a ready update when restarting after core stops"
+      },
+      {
+        "kind": "fixed",
+        "area": "app",
+        "text": "Keep the reason core stopped in the crash report"
+      }
+    ]
+  },
+  {
     "version": "0.10.0",
     "date": "2026-12-14",
     "changes": [
