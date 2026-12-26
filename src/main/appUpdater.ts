@@ -18,7 +18,11 @@ export const appUpdater = (options: AppUpdaterOptions) => {
   const report = (event: UpdaterEvent) => {
     const next = afterUpdaterEvent(status, event)
 
-    if (next.state === status.state && next.version === status.version) {
+    if (
+      next.state === status.state &&
+      next.version === status.version &&
+      next.progress?.transferred === status.progress?.transferred
+    ) {
       return
     }
 
@@ -49,6 +53,10 @@ export const appUpdater = (options: AppUpdaterOptions) => {
   autoUpdater.on('update-available', (info) => {
     options.log.info('Downloading an update', { version: info.version })
     report({ type: 'available', version: info.version })
+  })
+
+  autoUpdater.on('download-progress', ({ transferred, total }) => {
+    report({ type: 'progress', progress: { transferred, total } })
   })
 
   autoUpdater.on('update-downloaded', (info) => {

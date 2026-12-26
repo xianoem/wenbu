@@ -1,11 +1,12 @@
 import * as SqliteClient from '@effect/sql-sqlite-node/SqliteClient'
 import { assert, describe, it } from '@effect/vitest'
 import { Effect, Layer, Option, Stream } from 'effect'
+import { HttpClient, HttpClientResponse } from 'effect/http'
 import { KeyValueStore } from 'effect/persistence'
 import { RpcTest } from 'effect/rpc'
-import { type Release, UpdateStatus, UpdatesRpc } from '#contract/Updates'
+import { IncomingNotesError, type Release, UpdateStatus, UpdatesRpc } from '#contract/Updates'
 import { MainUpdater } from './MainUpdater'
-import { updatesRpc } from './Updates'
+import { releaseNotesUrl, updatesRpc } from './Updates'
 
 const releases: ReadonlyArray<Release> = [
   {
@@ -34,8 +35,24 @@ const StoreLayer = KeyValueStore.layerSql().pipe(
   Layer.provide(SqliteClient.layer({ filename: ':memory:' })),
 )
 
-const at = (version: string) =>
-  updatesRpc({ version, releases }).pipe(Layer.provide(MainUpdater.fixed(ready)))
+const published = (version: string, reply: () => Response) =>
+  Layer.succeed(HttpClient.HttpClient)(
+    HttpClient.make((request) =>
+      Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          request.url === releaseNotesUrl(version)
+            ? reply()
+            : new Response('missing', { status: 404 }),
+        ),
+      ),
+    ),
+  )
+
+const at = (version: string, reply = () => Response.json(releases)) =>
+  updatesRpc({ version, releases }).pipe(
+    Layer.provide([MainUpdater.fixed(ready), published('0.3.0', reply)]),
+  )
 
 const whatsNewAt = (version: string) =>
   Effect.gen(function* () {
@@ -121,6 +138,33 @@ describe('Updates', () => {
         ['0.2.0', '0.1.0'],
       )
     }).pipe(Effect.provide(StoreLayer)),
+  )
+
+  it.effect('reads the notes of every version between the installed and the incoming one', () =>
+    Effect.gen(function* () {
+      const client = yield* RpcTest.makeClient(UpdatesRpc)
+      const incoming = yield* client.getIncomingNotes({ version: '0.3.0' })
+
+      assert.deepStrictEqual(incoming, releases.slice(0, 2))
+    }).pipe(Effect.provide(Layer.provide(at('0.1.0'), StoreLayer))),
+  )
+
+  it.effect('says so when the notes of the incoming version cannot be read', () =>
+    Effect.gen(function* () {
+      const client = yield* RpcTest.makeClient(UpdatesRpc)
+      const missing = yield* Effect.flip(client.getIncomingNotes({ version: '0.4.0' }))
+      const broken = yield* Effect.flip(client.getIncomingNotes({ version: '0.3.0' }))
+
+      assert.instanceOf(missing, IncomingNotesError)
+      assert.instanceOf(broken, IncomingNotesError)
+    }).pipe(
+      Effect.provide(
+        Layer.provide(
+          at('0.1.0', () => new Response('not json')),
+          StoreLayer,
+        ),
+      ),
+    ),
   )
 
   it.effect('relays the updater status from main', () =>

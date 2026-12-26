@@ -49,6 +49,16 @@ export const formatClock = (iso: string) =>
 
 const dayAndMonth = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long' })
 
+const releaseDay = new Intl.DateTimeFormat('en-GB', {
+  day: 'numeric',
+  month: 'long',
+  timeZone: 'UTC',
+})
+
+/** A release's date has no time, so it must not shift with the user's time zone. */
+export const formatReleaseDay = (date: string) =>
+  releaseDay.format(DateTime.toDate(DateTime.makeUnsafe(date)))
+
 const startOfDay = (time: DateTime.DateTime) =>
   DateTime.toEpochMillis(DateTime.startOf(DateTime.setZone(time, DateTime.zoneMakeLocal()), 'day'))
 

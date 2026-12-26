@@ -15,6 +15,20 @@ describe('afterUpdaterEvent', () => {
     expect(ready).toEqual(UpdateStatus.make({ state: 'ready', version: '0.3.0' }))
   })
 
+  it('carries how much of the update has arrived until it is ready', () => {
+    const downloading = UpdateStatus.make({ state: 'downloading', version: '0.3.0' })
+    const progress = { transferred: 63, total: 149 }
+    const partway = afterUpdaterEvent(downloading, { type: 'progress', progress })
+
+    expect(partway).toEqual(UpdateStatus.make({ ...downloading, progress }))
+
+    expect(afterUpdaterEvent(partway, { type: 'downloaded', version: '0.3.0' })).toEqual(
+      UpdateStatus.make({ state: 'ready', version: '0.3.0' }),
+    )
+
+    expect(afterUpdaterEvent(idle, { type: 'progress', progress })).toEqual(idle)
+  })
+
   it('goes back to idle when there is nothing newer or the check failed', () => {
     const checking = UpdateStatus.make({ state: 'checking' })
 

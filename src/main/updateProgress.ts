@@ -1,8 +1,9 @@
-import { UpdateStatus } from '#contract/Updates'
+import { type DownloadProgress, UpdateStatus } from '#contract/Updates'
 
 export type UpdaterEvent =
   | { readonly type: 'checking' }
   | { readonly type: 'available'; readonly version: string }
+  | { readonly type: 'progress'; readonly progress: DownloadProgress }
   | { readonly type: 'not-available' }
   | { readonly type: 'downloaded'; readonly version: string }
   | { readonly type: 'failed' }
@@ -15,6 +16,12 @@ export const afterUpdaterEvent = (current: UpdateStatus, event: UpdaterEvent): U
 
   if (current.state === 'ready') {
     return current
+  }
+
+  if (event.type === 'progress') {
+    return current.state === 'downloading'
+      ? UpdateStatus.make({ ...current, progress: event.progress })
+      : current
   }
 
   if (event.type === 'checking') {

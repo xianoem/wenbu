@@ -95,17 +95,35 @@ export const WhatsNew = Schema.Struct({
 
 export type WhatsNew = typeof WhatsNew.Type
 
+export const DownloadProgress = Schema.Struct({
+  transferred: Schema.Finite,
+  total: Schema.Finite,
+})
+
+export type DownloadProgress = typeof DownloadProgress.Type
+
 export const UpdateStatus = Schema.TaggedStruct('UpdateStatus', {
   state: Schema.Literals(['idle', 'checking', 'downloading', 'ready']),
   version: Schema.optional(Schema.String),
+  progress: Schema.optional(DownloadProgress),
 })
 
 export type UpdateStatus = typeof UpdateStatus.Type
+
+export class IncomingNotesError extends Schema.TaggedError<IncomingNotesError>()(
+  'IncomingNotesError',
+  { message: Schema.String },
+) {}
 
 export class UpdatesRpc extends RpcGroup.make(
   Rpc.make('getWhatsNew', { success: WhatsNew }),
   Rpc.make('markWhatsNewSeen', { success: WhatsNew }),
   Rpc.make('markAreaSeen', { payload: { area: Schema.String }, success: WhatsNew }),
+  Rpc.make('getIncomingNotes', {
+    payload: { version: Schema.String },
+    success: Schema.Array(Release),
+    error: IncomingNotesError,
+  }),
   Rpc.make('watchUpdate', { success: UpdateStatus, stream: true }),
   Rpc.make('installUpdate'),
 ) {}

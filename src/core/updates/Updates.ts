@@ -1,6 +1,13 @@
 import { Config, Effect, Layer, Schema, Semaphore } from 'effect'
+import { HttpClient, HttpClientResponse } from 'effect/http'
 import { KeyValueStore } from 'effect/persistence'
-import { compareVersions, Release, UpdatesRpc, WhatsNew } from '#contract/Updates'
+import {
+  compareVersions,
+  IncomingNotesError,
+  Release,
+  UpdatesRpc,
+  WhatsNew,
+} from '#contract/Updates'
 import * as SettingsStore from '../platform/SettingsStore'
 import { MainUpdater } from './MainUpdater'
 import releaseNotesJson from './releaseNotes.json' with { type: 'json' }
@@ -19,12 +26,18 @@ const neverRan: Seen = { seenVersion: '', notedVersion: '', newAreas: [] }
 
 const numbersOf = (version: string) => /\d+(\.\d+)*/.exec(version)?.[0] ?? '0'
 
+/** An installed Wenbu only ships the notes up to its own version, so newer ones come from the release's tag. */
+export const releaseNotesUrl = (version: string) =>
+  `https://raw.githubusercontent.com/xianoem/wenbu/v${encodeURIComponent(version)}/src/core/updates/releaseNotes.json`
+
+const releasesBetween = (releases: ReadonlyArray<Release>, after: string, upTo: string) =>
+  releases.filter(
+    (release) =>
+      compareVersions(release.version, after) > 0 && compareVersions(release.version, upTo) <= 0,
+  )
+
 const newAreasBetween = (releases: ReadonlyArray<Release>, after: string, upTo: string) =>
-  releases
-    .filter(
-      (release) =>
-        compareVersions(release.version, after) > 0 && compareVersions(release.version, upTo) <= 0,
-    )
+  releasesBetween(releases, after, upTo)
     .flatMap((release) => release.changes)
     .filter((change) => change.kind === 'new')
     .map((change) => change.area)
@@ -52,6 +65,7 @@ export const updatesRpc = (options: {
   UpdatesRpc.toLayer(
     Effect.gen(function* () {
       const updater = yield* MainUpdater
+      const http = yield* HttpClient.HttpClient
       const store = SettingsStore.make(yield* KeyValueStore.KeyValueStore, Seen, neverRan)
       const gate = yield* Semaphore.make(1)
       const version = numbersOf(options.version)
@@ -87,6 +101,23 @@ export const updatesRpc = (options: {
             ...seen,
             newAreas: seen.newAreas.filter((candidate) => candidate !== area),
           }))
+        }),
+        getIncomingNotes: Effect.fn('Updates.getIncomingNotes')(function* ({ version: incoming }) {
+          const published = yield* http.get(releaseNotesUrl(incoming)).pipe(
+            Effect.flatMap((response) => HttpClientResponse.filterStatusOk(response)),
+            Effect.flatMap((response) =>
+              HttpClientResponse.schemaBodyJson(Schema.Array(Release))(response),
+            ),
+            Effect.timeout('15 seconds'),
+            Effect.tapError((error) =>
+              Effect.logWarning("Couldn't load the notes of an incoming update", error),
+            ),
+            Effect.mapError(
+              () => new IncomingNotesError({ message: "The release notes couldn't be loaded." }),
+            ),
+          )
+
+          return releasesBetween(published, version, incoming)
         }),
         watchUpdate: () => updater.status,
         installUpdate: Effect.fn('Updates.install')(function* () {
