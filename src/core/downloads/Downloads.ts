@@ -234,12 +234,9 @@ export const DownloadsRpcLive = DownloadsRpc.toLayer(
 
       return new NoticeRun({
         label: 'Translate',
-        run: translator.value.translate(job.folder).pipe(
-          Effect.catchTags({
-            MangaError: (error) => notTranslated(job, error.message),
-            NotEnoughSpace: (error) => notTranslated(job, error.message),
-          }),
-        ),
+        run: translator.value
+          .translate(job.folder)
+          .pipe(Effect.catchTag('MangaError', (error) => notTranslated(job, error.message))),
       })
     })
 

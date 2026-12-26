@@ -5,6 +5,7 @@ import type { WindowAction } from './WindowAction'
 export interface WenbuBridge {
   readonly window: (action: WindowAction) => void
   readonly chooseFolder: () => Promise<string | undefined>
+  readonly chooseFolders: () => Promise<ReadonlyArray<string>>
   readonly chooseArchive: () => Promise<string | undefined>
   readonly chooseProgram: (folder: string) => Promise<string | undefined>
   readonly chooseSavePath: (suggested: string, extension: string) => Promise<string | undefined>
@@ -52,6 +53,7 @@ export const bridgeChannels = {
   requestCorePort: 'wenbu:request-core-port',
   window: 'wenbu:window',
   chooseFolder: 'wenbu:choose-folder',
+  chooseFolders: 'wenbu:choose-folders',
   chooseArchive: 'wenbu:choose-archive',
   chooseProgram: 'wenbu:choose-program',
   chooseSavePath: 'wenbu:choose-save-path',

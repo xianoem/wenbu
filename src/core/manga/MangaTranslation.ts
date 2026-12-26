@@ -1,13 +1,12 @@
 import { Context, Effect, Layer, Option, Ref } from 'effect'
 import type { MangaError } from '#contract/Manga'
-import type { NotEnoughSpace } from '#contract/Storage'
 
 export interface FolderTranslator {
   readonly ready: Effect.Effect<boolean>
-  readonly translate: (folder: string) => Effect.Effect<void, MangaError | NotEnoughSpace>
+  readonly translate: (folder: string) => Effect.Effect<void, MangaError>
 }
 
-/** Lets other features start a manga run, such as Downloads after a gallery arrives. */
+/** Lets other features add a folder to the manga queue, such as Downloads after a gallery arrives. */
 export class MangaTranslation extends Context.Service<
   MangaTranslation,
   {

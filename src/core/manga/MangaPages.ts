@@ -1,4 +1,4 @@
-import { Effect, FileSystem, Path } from 'effect'
+import { Effect, FileSystem, Option, Path } from 'effect'
 import { MangaError, type MangaSettings } from '#contract/Manga'
 
 export interface MangaPage {
@@ -46,6 +46,33 @@ const sharedOutput = (outputs: ReadonlyArray<string>, folder: string, fallback: 
 export const isValidFolderName = (name: string) =>
   name.trim() !== '' && !/[\\/:*?"<>|]/.test(name) && name.trim() !== '.' && name.trim() !== '..'
 
+const pageNames = (entries: ReadonlyArray<string>, path: Path.Path, outputFolderName: string) => {
+  const skipped = new Set([outputFolderName.toLowerCase(), editorOutputFolder])
+
+  return entries
+    .map((entry) => entry.replaceAll('\\', '/'))
+    .filter((entry) => {
+      const lower = entry.toLowerCase()
+      const folders = lower.split('/').slice(0, -1)
+
+      return pageExtensions.has(path.extname(lower)) && !folders.some((name) => skipped.has(name))
+    })
+    .toSorted((left, right) => naturally.compare(left, right))
+}
+
+export const firstPage = Effect.fnUntraced(function* (folder: string, outputFolderName: string) {
+  const fs = yield* FileSystem.FileSystem
+  const path = yield* Path.Path
+
+  const entries = yield* fs
+    .readDirectory(folder, { recursive: true })
+    .pipe(Effect.orElseSucceed(() => []))
+
+  return Option.map(Option.fromNullishOr(pageNames(entries, path, outputFolderName)[0]), (name) =>
+    path.join(folder, name),
+  )
+})
+
 export const listPages = Effect.fn('MangaPages.listPages')(function* (
   folder: string,
   settings: Pick<MangaSettings, 'outputFolderName' | 'outputFormat'>,
@@ -74,17 +101,7 @@ export const listPages = Effect.fn('MangaPages.listPages')(function* (
       ),
     )
 
-  const skipped = new Set([settings.outputFolderName.toLowerCase(), editorOutputFolder])
-
-  const names = entries
-    .map((entry) => entry.replaceAll('\\', '/'))
-    .filter((entry) => {
-      const lower = entry.toLowerCase()
-      const folders = lower.split('/').slice(0, -1)
-
-      return pageExtensions.has(path.extname(lower)) && !folders.some((name) => skipped.has(name))
-    })
-    .toSorted((left, right) => naturally.compare(left, right))
+  const names = pageNames(entries, path, settings.outputFolderName)
 
   // Each subfolder is its own gallery, so its translations go beside its own pages.
   const pages: ReadonlyArray<MangaPage> = yield* Effect.forEach(names, (name) =>

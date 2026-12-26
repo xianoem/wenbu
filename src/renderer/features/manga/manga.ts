@@ -9,9 +9,15 @@ export const mangaSettingsAtom = Core.query('getMangaSettings', undefined, {
 
 export const saveMangaSettingsAtom = Core.mutation('saveMangaSettings')
 
-export const checkMangaFolderAtom = Core.mutation('checkMangaFolder')
+export const addMangaFoldersAtom = Core.mutation('addMangaFolders')
 
-export const startMangaRunAtom = Core.mutation('startMangaRun')
+export const retryMangaRunAtom = Core.mutation('retryMangaRun')
+
+export const moveQueuedFolderAtom = Core.mutation('moveQueuedFolder')
+
+export const removeQueuedFolderAtom = Core.mutation('removeQueuedFolder')
+
+export const holdMangaQueueAtom = Core.mutation('holdMangaQueue')
 
 export const cancelMangaRunAtom = Core.mutation('cancelMangaRun')
 
@@ -23,6 +29,16 @@ export const mangaRunsAtom = Core.runtime.atom(
       const client = yield* Core
 
       return client('watchMangaRuns', undefined)
+    }),
+  ),
+)
+
+export const mangaQueueAtom = Core.runtime.atom(
+  Stream.unwrap(
+    Effect.gen(function* () {
+      const client = yield* Core
+
+      return client('watchMangaQueue', undefined)
     }),
   ),
 )

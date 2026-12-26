@@ -105,6 +105,7 @@ const onQuickTranslate = latestEvent<BridgeListener<'onQuickTranslate'>>(
 const bridge: WenbuBridge = {
   window: (action) => ipcRenderer.send(bridgeChannels.window, action),
   chooseFolder: () => ipcRenderer.invoke(bridgeChannels.chooseFolder),
+  chooseFolders: () => ipcRenderer.invoke(bridgeChannels.chooseFolders),
   chooseArchive: () => ipcRenderer.invoke(bridgeChannels.chooseArchive),
   chooseProgram: (folder) => ipcRenderer.invoke(bridgeChannels.chooseProgram, folder),
   chooseSavePath: (suggested, extension) =>

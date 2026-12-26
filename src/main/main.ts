@@ -919,6 +919,20 @@ ipcMain.handle(bridgeChannels.chooseFolder, async (event) => {
   return result.canceled ? undefined : result.filePaths[0]
 })
 
+ipcMain.handle(bridgeChannels.chooseFolders, async (event) => {
+  const window = BrowserWindow.fromWebContents(event.sender)
+
+  const options: Electron.OpenDialogOptions = {
+    properties: ['openDirectory', 'multiSelections'],
+  }
+
+  const result = await (window === null
+    ? dialog.showOpenDialog(options)
+    : dialog.showOpenDialog(window, options))
+
+  return result.canceled ? [] : result.filePaths
+})
+
 ipcMain.handle(bridgeChannels.chooseArchive, async (event) => {
   const window = BrowserWindow.fromWebContents(event.sender)
 

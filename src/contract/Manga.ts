@@ -1,6 +1,6 @@
 import { Schema } from 'effect'
 import { Rpc, RpcGroup } from 'effect/rpc'
-import { NotEnoughSpace, SpaceShortfall } from './Storage'
+import { SpaceShortfall } from './Storage'
 
 export const mangaLanguages = [
   { code: 'ENG', name: 'English' },
@@ -92,14 +92,34 @@ export const defaultMangaSettings: MangaSettings = {
   existingPages: 'skip',
 }
 
-export const MangaFolder = Schema.Struct({
+export const QueuedFolder = Schema.Struct({
+  id: Schema.String,
   folder: Schema.String,
-  outputFolder: Schema.String,
-  pages: Schema.Int,
-  translatedPages: Schema.Int,
+  pages: Schema.Struct({ total: Schema.Int, left: Schema.Int }),
+  cover: Schema.optional(Schema.String),
+  /** Set for a retry: only these pages and ones without a translation are translated. */
+  retryPages: Schema.optional(Schema.Array(Schema.String)),
 })
 
-export type MangaFolder = typeof MangaFolder.Type
+export type QueuedFolder = typeof QueuedFolder.Type
+
+export const MangaQueue = Schema.Struct({
+  folders: Schema.Array(QueuedFolder),
+  /** The folder being translated finishes, and the next one waits for the user. */
+  held: Schema.Boolean,
+  /** Folders finished since the queue was last empty. */
+  finished: Schema.Int,
+  /** Why Wenbu held the queue itself. */
+  problem: Schema.optional(
+    Schema.Struct({ message: Schema.String, space: Schema.optional(SpaceShortfall) }),
+  ),
+})
+
+export type MangaQueue = typeof MangaQueue.Type
+
+export const RefusedFolder = Schema.Struct({ folder: Schema.String, message: Schema.String })
+
+export type RefusedFolder = typeof RefusedFolder.Type
 
 export const PageStage = Schema.Literals([
   'detecting',
@@ -150,6 +170,7 @@ export class MangaRun extends Schema.Class<MangaRun>('MangaRun')({
   outputFolder: Schema.String,
   /** The first gallery to open, when the folder holds chapter folders instead of pages. */
   readFolder: Schema.optional(Schema.String),
+  cover: Schema.optional(Schema.String),
   status: MangaRunStatus,
   startedAt: Schema.String,
   finishedAt: Schema.optional(Schema.String),
@@ -198,7 +219,7 @@ export class MangaError extends Schema.TaggedError<MangaError>()('MangaError', {
   field: Schema.optional(Schema.String),
 }) {}
 
-const ByFolder = { folder: Schema.String }
+const ByQueued = { queuedId: Schema.String }
 
 const ByRun = { runId: Schema.String }
 
@@ -209,12 +230,16 @@ export class MangaRpc extends RpcGroup.make(
     success: MangaSettings,
     error: MangaError,
   }),
-  Rpc.make('checkMangaFolder', { payload: ByFolder, success: MangaFolder, error: MangaError }),
-  Rpc.make('startMangaRun', {
-    payload: ByFolder,
-    success: Schema.String,
-    error: Schema.Union([MangaError, NotEnoughSpace]),
+  Rpc.make('addMangaFolders', {
+    payload: { folders: Schema.Array(Schema.String) },
+    success: Schema.Array(RefusedFolder),
+    error: MangaError,
   }),
+  Rpc.make('retryMangaRun', { payload: ByRun, error: MangaError }),
+  Rpc.make('moveQueuedFolder', { payload: { ...ByQueued, to: Schema.Int } }),
+  Rpc.make('removeQueuedFolder', { payload: ByQueued }),
+  Rpc.make('holdMangaQueue', { payload: { held: Schema.Boolean } }),
+  Rpc.make('watchMangaQueue', { success: MangaQueue, stream: true }),
   Rpc.make('cancelMangaRun', { payload: ByRun }),
   Rpc.make('removeMangaRun', { payload: ByRun, error: MangaError }),
   Rpc.make('watchMangaRuns', { success: Schema.Array(MangaRun), stream: true }),

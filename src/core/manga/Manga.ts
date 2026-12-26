@@ -11,6 +11,7 @@ import {
   Option,
   Context,
   Path,
+  Result,
   Schema,
   Stream,
   SubscriptionRef,
@@ -21,11 +22,13 @@ import {
   defaultMangaSettings,
   languageName,
   MangaError,
+  MangaQueue,
   MangaRpc,
   MangaRun,
   MangaRuntimeState,
   MangaSettings,
   type PageStage,
+  type QueuedFolder,
   type RecentPage,
 } from '#contract/Manga'
 import { NotEnoughSpace, type SpaceShortfall } from '#contract/Storage'
@@ -47,7 +50,8 @@ import {
   sampleExchange,
   systemPrompt,
 } from './MangaPrompt'
-import { isValidFolderName, listPages, type MangaPage } from './MangaPages'
+import { firstPage, isValidFolderName, listPages, type MangaPage } from './MangaPages'
+import { added, emptyQueue, finishedOne, held, moved, removed, reopened, taken } from './MangaQueue'
 import { type MangaWorker, MangaRuntime, RunEvent, type RunHandle } from './MangaRuntime'
 import { workerOptions } from './MangaOptions'
 
@@ -57,7 +61,9 @@ const encodeRun = Schema.encodeEffect(Schema.fromJsonString(MangaRun))
 
 export const mangaSettingsKey = 'manga-translation'
 
-const historyLimit = 50
+const queueKey = 'manga-queue'
+
+const historyLimit = 200
 
 const problemLimit = 50
 
@@ -211,10 +217,17 @@ export const MangaRpcLive = MangaRpc.toLayer(
     const background = yield* Background
     const mangaTranslation = yield* MangaTranslation
 
-    const store = SettingsStore.make(
-      yield* KeyValueStore.KeyValueStore,
-      MangaSettings,
-      defaultMangaSettings,
+    const keyValues = yield* KeyValueStore.KeyValueStore
+    const store = SettingsStore.make(keyValues, MangaSettings, defaultMangaSettings)
+    const queueStore = SettingsStore.make(keyValues, MangaQueue, emptyQueue)
+
+    const queue = yield* SubscriptionRef.make(
+      reopened(yield* Effect.orDie(queueStore.get(queueKey))),
+    )
+
+    yield* SubscriptionRef.changes(queue).pipe(
+      Stream.runForEach((current) => Effect.orDie(queueStore.set(queueKey, current))),
+      Effect.forkScoped,
     )
 
     yield* Effect.forkScoped(warmOnEngineChange(plugins, runtime))
@@ -243,13 +256,13 @@ export const MangaRpcLive = MangaRpc.toLayer(
 
     for (const { run } of yield* Effect.orDie(recentRuns(historyLimit))) {
       if (run.status === 'running') {
-        const { activity: _activity, ...rest } = run
+        const { activity: _activity, recentPages: _recentPages, ...rest } = run
 
         yield* save(
           MangaRun.make({
             ...rest,
             status: 'failed',
-            error: 'Wenbu closed before this run finished. Start it again to translate the rest.',
+            error: 'Wenbu closed before this run finished. Retry it to translate the rest.',
           }),
         )
       }
@@ -262,7 +275,30 @@ export const MangaRpcLive = MangaRpc.toLayer(
     const update = (id: string, change: (run: MangaRun) => MangaRun) =>
       SubscriptionRef.update(runs, (all) => all.map((run) => (run.id === id ? change(run) : run)))
 
+    /** Keeps the pages done so far, for when Wenbu closes before the run ends. */
+    const saveCurrent = Effect.fnUntraced(function* (id: string) {
+      const run = (yield* SubscriptionRef.get(runs)).find((candidate) => candidate.id === id)
+
+      yield* run === undefined ? Effect.void : save(run)
+    })
+
     const getSettings = Effect.orDie(store.get(mangaSettingsKey))
+
+    const hasNoCover = (run: MangaRun) => run.cover === undefined && run.status !== 'running'
+
+    // Runs from before 0.12 have no cover yet.
+    yield* Effect.gen(function* () {
+      const settings = yield* getSettings
+
+      for (const { id, folder } of (yield* SubscriptionRef.get(runs)).filter(hasNoCover)) {
+        const cover = yield* firstPage(folder, settings.outputFolderName)
+
+        if (Option.isSome(cover)) {
+          yield* update(id, (run) => MangaRun.make({ ...run, cover: cover.value }))
+          yield* saveCurrent(id)
+        }
+      }
+    }).pipe(Effect.provideContext(files), Effect.forkScoped)
 
     yield* (yield* PresetReferences).register({
       area: 'Manga translation',
@@ -451,7 +487,7 @@ export const MangaRpcLive = MangaRpc.toLayer(
           tracked.set(page, { ...current, ...patch, seconds: (millis - current.startedAt) / 1000 })
           finishedOrder.push(page)
 
-          return progress()
+          return Effect.andThen(progress(), saveCurrent(runId))
         })
 
       const noteProblem = (page: number, message: string) => {
@@ -640,14 +676,7 @@ export const MangaRpcLive = MangaRpc.toLayer(
       )
     })
 
-    const start = Effect.fn('Manga.start')(function* (folder: string) {
-      if (Option.isSome(yield* FiberHandle.get(active))) {
-        return yield* new MangaError({
-          reason: 'conflict',
-          message: 'A manga folder is already being translated.',
-        })
-      }
-
+    const readyToRun = Effect.gen(function* () {
       const settings = yield* getSettings
 
       if (settings.presetId === '') {
@@ -662,7 +691,31 @@ export const MangaRpcLive = MangaRpc.toLayer(
           ),
         )
 
-      const plugin = yield* enabledEngine
+      return {
+        settings,
+        presetName: `${preset.presetName} · ${preset.modelName}`,
+        plugin: yield* enabledEngine,
+      }
+    })
+
+    type Ready = Effect.Success<typeof readyToRun>
+
+    const wantedPages = (
+      { retryPages }: Pick<QueuedFolder, 'retryPages'>,
+      settings: MangaSettings,
+      pages: ReadonlyArray<MangaPage>,
+    ) => {
+      if (retryPages !== undefined) {
+        return pages.filter((page) => !page.translated || retryPages.includes(page.name))
+      }
+
+      return settings.existingPages === 'skip' ? pages.filter((page) => !page.translated) : pages
+    }
+
+    const pagesFor = Effect.fnUntraced(function* (
+      { folder, retryPages }: Pick<QueuedFolder, 'folder' | 'retryPages'>,
+      settings: MangaSettings,
+    ) {
       const { outputFolder, pages } = yield* pagesOf(folder, settings)
 
       if (pages.length === 0) {
@@ -672,45 +725,107 @@ export const MangaRpcLive = MangaRpc.toLayer(
         })
       }
 
-      const todo =
-        settings.existingPages === 'skip' ? pages.filter((page) => !page.translated) : pages
+      return { outputFolder, pages, todo: wantedPages({ retryPages }, settings, pages) }
+    })
 
-      const skipped = pages.length - todo.length
+    const newRun = Effect.fnUntraced(function* (
+      queued: QueuedFolder,
+      { settings, presetName }: Ready,
+      details: Pick<MangaRun, 'outputFolder' | 'pages'> & {
+        readonly cover?: string | undefined
+        readonly readFolder?: string | undefined
+      },
+    ) {
+      const cover = details.cover ?? queued.cover
 
-      const sourceBytes = yield* Effect.forEach(todo, (page) =>
-        fs.stat(page.source).pipe(
-          Effect.map((info) => Number(info.size)),
-          Effect.orElseSucceed(() => 0),
-        ),
-      )
-
-      yield* disk.ensure(outputFolder, 2 * sourceBytes.reduce((sum, size) => sum + size, 0))
-
-      if (settings.existingPages === 'skip') {
-        yield* bringOver(pages)
-      }
-
-      const path = Context.get(files, Path.Path)
-      const firstGallery = path.dirname(pages[0]?.source ?? folder)
-      const inSubfolder = path.resolve(firstGallery) !== path.resolve(folder.trim())
-
-      const run = MangaRun.make({
+      return MangaRun.make({
         id: yield* Effect.orDie(crypto.randomUUIDv7()),
-        folder: folder.trim(),
-        outputFolder,
-        ...(inSubfolder ? { readFolder: firstGallery } : {}),
+        folder: queued.folder,
+        outputFolder: details.outputFolder,
+        ...(details.readFolder === undefined ? {} : { readFolder: details.readFolder }),
+        ...(cover === undefined ? {} : { cover }),
         status: 'running',
         startedAt: yield* now,
-        presetName: `${preset.presetName} · ${preset.modelName}`,
+        presetName,
         targetLanguage: settings.targetLanguage,
-        pages: { total: pages.length, done: 0, failed: 0, skipped },
+        pages: details.pages,
         activity: 'Starting the manga worker',
         usage: { inputTokens: 0, outputTokens: 0 },
         problems: [],
       })
+    })
 
-      yield* save(run)
+    /** Takes the folder out of the queue as its run appears, or not at all. */
+    const begin = Effect.fnUntraced(function* (queued: QueuedFolder, run: MangaRun) {
+      if (!(yield* SubscriptionRef.modify(queue, (current) => taken(current, queued.id)))) {
+        return false
+      }
+
       yield* SubscriptionRef.update(runs, (all) => [run, ...all].slice(0, historyLimit))
+      yield* save(run)
+
+      return true
+    })
+
+    const holdQueue = (problem: NonNullable<MangaQueue['problem']>) =>
+      SubscriptionRef.update(queue, (current) => held(current, true, problem))
+
+    const translateFolder = Effect.fn('Manga.translateFolder')(function* (queued: QueuedFolder) {
+      const ready = yield* readyToRun
+      const { settings, plugin } = ready
+
+      const found = yield* pagesFor(queued, settings).pipe(
+        Effect.tap(({ outputFolder, pages, todo }) =>
+          Effect.gen(function* () {
+            const sourceBytes = yield* Effect.forEach(todo, (page) =>
+              fs.stat(page.source).pipe(
+                Effect.map((info) => Number(info.size)),
+                Effect.orElseSucceed(() => 0),
+              ),
+            )
+
+            yield* disk.ensure(outputFolder, 2 * sourceBytes.reduce((sum, size) => sum + size, 0))
+
+            if (settings.existingPages === 'skip') {
+              yield* bringOver(pages)
+            }
+          }),
+        ),
+        Effect.map((work) => Result.succeed(work)),
+        Effect.catchTag('MangaError', (error) => Effect.succeed(Result.fail(error))),
+      )
+
+      if (Result.isFailure(found)) {
+        const { total, left } = queued.pages
+
+        const run = yield* newRun(queued, ready, {
+          outputFolder: queued.folder,
+          pages: { total, done: 0, failed: 0, skipped: total - left },
+        })
+
+        if (yield* begin(queued, run)) {
+          yield* finish(run.id, { status: 'failed', error: found.failure.message })
+        }
+
+        return
+      }
+
+      const { outputFolder, pages, todo } = found.success
+      const skipped = pages.length - todo.length
+      const path = Context.get(files, Path.Path)
+      const firstGallery = path.dirname(pages[0]?.source ?? queued.folder)
+      const inSubfolder = path.resolve(firstGallery) !== path.resolve(queued.folder)
+
+      const run = yield* newRun(queued, ready, {
+        outputFolder,
+        cover: pages[0]?.source,
+        readFolder: inSubfolder ? firstGallery : undefined,
+        pages: { total: pages.length, done: 0, failed: 0, skipped },
+      })
+
+      if (!(yield* begin(queued, run))) {
+        return
+      }
 
       yield* Effect.logInfo('Manga run started').pipe(
         Effect.annotateLogs({
@@ -725,18 +840,19 @@ export const MangaRpcLive = MangaRpc.toLayer(
       if (todo.length === 0) {
         yield* finish(run.id, { status: 'translated' })
 
-        return run.id
+        return
       }
 
       const workflow = execute(run.id, settings, plugin, todo).pipe(
         Effect.matchCauseEffect({
           onSuccess: ({ outcome, done, failed, space }) => {
             if (space !== undefined) {
-              return finish(run.id, {
-                status: done > 0 ? 'partial' : 'failed',
-                error: new NotEnoughSpace(space).message,
-                space,
-              })
+              const { message } = new NotEnoughSpace(space)
+
+              return Effect.andThen(
+                finish(run.id, { status: done > 0 ? 'partial' : 'failed', error: message, space }),
+                holdQueue({ message, space }),
+              )
             }
 
             if ('error' in outcome) {
@@ -774,9 +890,102 @@ export const MangaRpcLive = MangaRpc.toLayer(
         }),
       )
 
-      yield* FiberHandle.run(active, workflow)
+      yield* Fiber.await(yield* FiberHandle.run(active, workflow))
+    })
 
-      return run.id
+    const translateNext = Effect.gen(function* () {
+      const next = yield* SubscriptionRef.changes(queue).pipe(
+        Stream.filter((current) => !current.held && current.folders.length > 0),
+        Stream.runHead,
+      )
+
+      const queued = Option.getOrUndefined(next)?.folders[0]
+
+      if (queued === undefined) {
+        return
+      }
+
+      yield* translateFolder(queued)
+      yield* SubscriptionRef.update(queue, (current) => finishedOne(current))
+    }).pipe(
+      Effect.catchTags({
+        MangaError: ({ message }) => holdQueue({ message }),
+        NotEnoughSpace: ({ message, shortfall }) => holdQueue({ message, space: shortfall }),
+      }),
+      Effect.catchDefect((defect) =>
+        Effect.andThen(
+          Effect.logError('Manga queue stopped unexpectedly', defect),
+          holdQueue({ message: 'Something went wrong. Try again.' }),
+        ),
+      ),
+    )
+
+    yield* Effect.forkScoped(Effect.forever(translateNext))
+
+    const enqueue = Effect.fnUntraced(function* (
+      wanted: Pick<QueuedFolder, 'folder' | 'retryPages'>,
+      settings: MangaSettings,
+    ) {
+      const { pages, todo } = yield* pagesFor(wanted, settings)
+      const path = Context.get(files, Path.Path)
+      const cover = pages[0]?.source
+
+      const sameFolder = (other: string) =>
+        path.resolve(other).toLowerCase() === path.resolve(wanted.folder).toLowerCase()
+
+      const queued: QueuedFolder = {
+        id: yield* Effect.orDie(crypto.randomUUIDv7()),
+        ...wanted,
+        pages: { total: pages.length, left: todo.length },
+        ...(cover === undefined ? {} : { cover }),
+      }
+
+      const running = (yield* SubscriptionRef.get(runs)).some(
+        (run) => run.status === 'running' && sameFolder(run.folder),
+      )
+
+      const accepted = yield* SubscriptionRef.modify(queue, (current) =>
+        running || current.folders.some((other) => sameFolder(other.folder))
+          ? [false, current]
+          : [true, added(current, queued)],
+      )
+
+      if (!accepted) {
+        return yield* new MangaError({
+          reason: 'conflict',
+          message: 'The folder is already in the queue.',
+        })
+      }
+    })
+
+    const add = Effect.fn('Manga.add')(function* (folders: ReadonlyArray<string>) {
+      const { settings } = yield* readyToRun
+
+      const refused = yield* Effect.forEach(folders, (folder) =>
+        enqueue({ folder: folder.trim() }, settings).pipe(
+          Effect.as([]),
+          Effect.catchTag('MangaError', ({ message }) => Effect.succeed([{ folder, message }])),
+        ),
+      )
+
+      return refused.flat()
+    })
+
+    const retry = Effect.fn('Manga.retry')(function* (runId: string) {
+      const { settings } = yield* readyToRun
+      const run = (yield* SubscriptionRef.get(runs)).find((candidate) => candidate.id === runId)
+
+      if (run === undefined) {
+        return yield* new MangaError({
+          reason: 'not-found',
+          message: 'This run is no longer in the history.',
+        })
+      }
+
+      yield* enqueue(
+        { folder: run.folder, retryPages: run.problems.map((problem) => problem.page) },
+        settings,
+      )
     })
 
     const cancel = Effect.fn('Manga.cancel')(function* (runId: string) {
@@ -821,7 +1030,13 @@ export const MangaRpcLive = MangaRpc.toLayer(
 
     yield* mangaTranslation.register({
       ready: Effect.map(plugins.mangaEngine, Option.isSome),
-      translate: (folder) => Effect.asVoid(start(folder)),
+      translate: Effect.fnUntraced(function* (folder) {
+        const [refused] = yield* add([folder])
+
+        if (refused !== undefined) {
+          return yield* new MangaError({ reason: 'invalid', message: refused.message })
+        }
+      }),
     })
 
     return MangaRpc.of({
@@ -833,18 +1048,15 @@ export const MangaRpcLive = MangaRpc.toLayer(
 
         return clean
       }),
-      checkMangaFolder: Effect.fn('Manga.checkFolder')(function* ({ folder }) {
-        const settings = yield* getSettings
-        const { outputFolder, pages } = yield* pagesOf(folder, settings)
-
-        return {
-          folder: folder.trim(),
-          outputFolder,
-          pages: pages.length,
-          translatedPages: pages.filter((page) => page.translated).length,
-        }
-      }),
-      startMangaRun: ({ folder }) => start(folder),
+      addMangaFolders: ({ folders }) => add(folders),
+      retryMangaRun: ({ runId }) => retry(runId),
+      moveQueuedFolder: ({ queuedId, to }) =>
+        SubscriptionRef.update(queue, (current) => moved(current, queuedId, to)),
+      removeQueuedFolder: ({ queuedId }) =>
+        SubscriptionRef.update(queue, (current) => removed(current, queuedId)),
+      holdMangaQueue: ({ held: hold }) =>
+        SubscriptionRef.update(queue, (current) => held(current, hold)),
+      watchMangaQueue: () => SubscriptionRef.changes(queue),
       cancelMangaRun: ({ runId }) => cancel(runId),
       removeMangaRun: ({ runId }) => remove(runId),
       watchMangaRuns: () => SubscriptionRef.changes(runs),

@@ -3,8 +3,6 @@ import {
   ArrowClockwiseIcon,
   BellIcon,
   CalendarBlankIcon,
-  CaretLeftIcon,
-  CaretRightIcon,
   CheckIcon,
   ClockIcon,
   XIcon,
@@ -21,8 +19,10 @@ import type {
 } from '#contract/Details'
 import { formatDay } from '#lib/format'
 import { gameIdAtom, openWorkAtom, screenAtom } from '#lib/navigation'
+import { pageOf } from '#lib/paging'
 import { Button } from '#ui/button'
 import { OverflowText } from '#ui/overflow-text'
+import { Pager } from '#ui/pager'
 import { Skeleton } from '#ui/skeleton'
 import { Spinner } from '#ui/spinner'
 import {
@@ -259,9 +259,7 @@ function Works({ list, period }: { readonly list: DLsiteList; readonly period: R
   }
 
   const { works, fetchedAt, problem } = result.value
-  const pages = Math.max(1, Math.ceil(works.length / pageSize))
-  const current = Math.min(page, pages - 1)
-  const shown = works.slice(current * pageSize, (current + 1) * pageSize)
+  const { current, last, start, shown } = pageOf(works, page, pageSize)
 
   return (
     <>
@@ -295,33 +293,14 @@ function Works({ list, period }: { readonly list: DLsiteList; readonly period: R
           </>
         )}
         <span className="flex-1" />
-        {pages > 1 ? (
-          <>
-            <span className="tabular-nums">
-              {current * pageSize + 1}–{current * pageSize + shown.length} of {works.length}
-            </span>
-            <Button
-              variant="secondary"
-              size="icon-sm"
-              className="rounded-full"
-              aria-label="Previous page"
-              disabled={current === 0}
-              onClick={() => setPage(current - 1)}
-            >
-              <CaretLeftIcon />
-            </Button>
-            <Button
-              variant="secondary"
-              size="icon-sm"
-              className="rounded-full"
-              aria-label="Next page"
-              disabled={current === pages - 1}
-              onClick={() => setPage(current + 1)}
-            >
-              <CaretRightIcon />
-            </Button>
-          </>
-        ) : null}
+        <Pager
+          current={current}
+          last={last}
+          start={start}
+          shown={shown.length}
+          total={works.length}
+          onChange={setPage}
+        />
       </div>
     </>
   )

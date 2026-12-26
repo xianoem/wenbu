@@ -57,28 +57,32 @@ function TranslateButton({ onTranslate }: { readonly onTranslate: () => void }) 
   )
 }
 
+const mangaProgress = (run: MangaRun) =>
+  [`${run.pages.done + run.pages.skipped}/${run.pages.total} pages`, run.activity]
+    .filter(Boolean)
+    .join(' · ')
+
 function MangaProgress({
   run,
   onCancel,
 }: {
-  readonly run: MangaRun
+  readonly run: MangaRun | undefined
   readonly onCancel: () => void
 }) {
-  const pages = `${run.pages.done + run.pages.skipped}/${run.pages.total} pages`
-
   return (
     <div className="mx-3 mb-2 flex items-center gap-2 rounded-xl bg-muted/45 px-2.5 py-1.5 text-[11px] text-muted-foreground">
       <TranslateIcon className="shrink-0" />
       <span className="min-w-0 flex-1 truncate">
-        {run.status === 'running'
-          ? [pages, run.activity].filter(Boolean).join(' · ')
-          : 'Translated'}
+        {run === undefined ? 'Waiting in the manga queue' : mangaProgress(run)}
       </span>
-      {run.status === 'running' ? (
-        <Button variant="ghost" size="icon-xs" aria-label="Cancel translation" onClick={onCancel}>
-          <XIcon />
-        </Button>
-      ) : null}
+      <Button
+        variant="ghost"
+        size="icon-xs"
+        aria-label={run === undefined ? 'Remove from the manga queue' : 'Cancel translation'}
+        onClick={onCancel}
+      >
+        <XIcon />
+      </Button>
     </div>
   )
 }
@@ -104,12 +108,14 @@ const pastIcon = (job: DownloadJob) => {
 export function PastRow({
   job,
   mangaRun,
+  waitsForManga,
   canTranslate,
   onTranslate,
   onCancelTranslation,
 }: {
   readonly job: DownloadJob
   readonly mangaRun: MangaRun | undefined
+  readonly waitsForManga: boolean
   readonly canTranslate: boolean
   readonly onTranslate: () => void
   readonly onCancelTranslation: () => void
@@ -121,6 +127,7 @@ export function PastRow({
   const stopped = job.status !== 'finished'
   const needsSignIn = job.status === 'failed' && job.problem?.reason === 'sign-in'
   const folder = job.folder
+  const inManga = mangaRun !== undefined || waitsForManga
 
   return (
     <div className="group rounded-xl transition-colors hover:bg-muted/45">
@@ -154,7 +161,7 @@ export function PastRow({
             !stopped && 'opacity-0 group-hover:opacity-100',
           )}
         >
-          {!stopped && canTranslate && mangaRun === undefined ? (
+          {!stopped && canTranslate && !inManga ? (
             <TranslateButton onTranslate={onTranslate} />
           ) : null}
           {!stopped && folder !== undefined ? (
@@ -199,9 +206,7 @@ export function PastRow({
           </Button>
         </div>
       </div>
-      {mangaRun === undefined ? null : (
-        <MangaProgress run={mangaRun} onCancel={onCancelTranslation} />
-      )}
+      {inManga ? <MangaProgress run={mangaRun} onCancel={onCancelTranslation} /> : null}
     </div>
   )
 }

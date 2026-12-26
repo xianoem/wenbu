@@ -19,9 +19,15 @@ import {
 import { KeyValueStore } from 'effect/persistence'
 import { RpcTest } from 'effect/rpc'
 import { OpenGallery } from '#contract/Background'
-import { defaultMangaSettings, MangaRpc, type MangaRun, type MangaSettings } from '#contract/Manga'
+import {
+  defaultMangaSettings,
+  type MangaQueue,
+  MangaRpc,
+  type MangaRun,
+  type MangaSettings,
+} from '#contract/Manga'
 import type { Plugin } from '#contract/Plugins'
-import { NotEnoughSpace, reserveBytes } from '#contract/Storage'
+import { reserveBytes } from '#contract/Storage'
 import { Background } from '../background/Background'
 import { type CompletionRequest, LlmClient } from '../llm/LlmClient'
 import { PresetReferences } from '../llm/PresetReferences'
@@ -64,6 +70,8 @@ const setup = Effect.fn(function* (
     warmUntil?: string
     /** Makes the worker start but never get ready. */
     silentWorker?: boolean
+    /** Galleries the queue still holds from the last time Wenbu ran. */
+    queued?: ReadonlyArray<string>
   } = {},
 ) {
   const fs = yield* FileSystem.FileSystem
@@ -81,6 +89,34 @@ const setup = Effect.fn(function* (
   for (const page of ['1.jpg', '2.jpg', '3.jpg']) {
     yield* fs.writeFileString(path.join(folder, page), '')
   }
+
+  const galleries: Record<string, string> = {}
+
+  for (const name of options.queued ?? []) {
+    const gallery = path.join(root, name)
+
+    galleries[name] = gallery
+    yield* fs.makeDirectory(gallery)
+    yield* fs.writeFileString(path.join(gallery, '1.jpg'), '')
+  }
+
+  const savedQueue = Layer.effectDiscard(
+    Effect.gen(function* () {
+      const store = yield* KeyValueStore.KeyValueStore
+
+      const queue = yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))({
+        folders: Object.entries(galleries).map(([id, gallery]) => ({
+          id,
+          folder: gallery,
+          pages: { total: 1, left: 1 },
+        })),
+        held: false,
+        finished: 0,
+      })
+
+      yield* store.set('manga-queue', queue)
+    }),
+  )
 
   const llm = Layer.succeed(LlmClient)({
     model: () => Effect.die('The Game Guide model is not used here.'),
@@ -141,6 +177,7 @@ const setup = Effect.fn(function* (
     Layer.provide(
       Layer.mergeAll(llm, plugins, runtime, DiskSpace.fixed(options.freeBytes ?? 100 * 1024 ** 3)),
     ),
+    Layer.provide(savedQueue),
     Layer.provideMerge(KeyValueStore.layerSql({ table: 'settings' })),
     Layer.provide(Database.layer(':memory:')),
     Layer.provide(
@@ -161,6 +198,34 @@ const setup = Effect.fn(function* (
       Effect.map(Option.getOrThrow),
     )
 
+  const translate = Effect.fnUntraced(function* (gallery: string) {
+    const [known = []] = yield* client.watchMangaRuns().pipe(Stream.take(1), Stream.runCollect)
+    const refused = yield* client.addMangaFolders({ folders: [gallery] })
+
+    expect(refused).toEqual([])
+
+    return yield* client.watchMangaRuns().pipe(
+      Stream.map((runs) => runs.find((run) => known.every((before) => before.id !== run.id))),
+      Stream.filter((run) => run !== undefined),
+      Stream.runHead,
+      Effect.map((run) => Option.getOrThrow(run).id),
+    )
+  })
+
+  const finishedRuns = (count: number) =>
+    client.watchMangaRuns().pipe(
+      Stream.filter(
+        (runs) => runs.length === count && runs.every((run) => run.status !== 'running'),
+      ),
+      Stream.runHead,
+      Effect.map(Option.getOrThrow),
+    )
+
+  const queueWhen = (wanted: (queue: MangaQueue) => boolean) =>
+    client
+      .watchMangaQueue()
+      .pipe(Stream.filter(wanted), Stream.runHead, Effect.map(Option.getOrThrow))
+
   const withPreset = (change: Partial<MangaSettings> = {}) =>
     client.saveMangaSettings({ ...defaultMangaSettings, presetId: 'preset-1', ...change })
 
@@ -168,6 +233,10 @@ const setup = Effect.fn(function* (
     client,
     folder,
     root,
+    galleries,
+    translate,
+    finishedRuns,
+    queueWhen,
     requests,
     settle,
     withPreset,
@@ -221,40 +290,182 @@ describe('Manga', () => {
   )
 
   test(
-    'refuses to start when the drive cannot hold the translated pages',
+    'holds the queue when the drive cannot hold the translated pages',
     Effect.gen(function* () {
-      const { client, folder, withPreset } = yield* setup({ freeBytes: reserveBytes })
+      const { client, folder, withPreset, queueWhen } = yield* setup({ freeBytes: reserveBytes })
       const fs = yield* FileSystem.FileSystem
       const path = yield* Path.Path
 
       yield* fs.writeFile(path.join(folder, '1.jpg'), new Uint8Array(10))
       yield* withPreset()
+      yield* client.addMangaFolders({ folders: [folder] })
 
-      expect(yield* Effect.flip(client.startMangaRun({ folder }))).toBeInstanceOf(NotEnoughSpace)
+      const queue = yield* queueWhen(({ held }) => held)
+
+      expect(queue.folders.map((queued) => queued.folder)).toEqual([folder])
+      expect(queue.problem?.space).toMatchObject({ freeBytes: reserveBytes })
     }),
   )
 
   test(
     'stops the run when the drive fills up before a page',
     Effect.gen(function* () {
-      const { client, folder, withPreset, settle } = yield* setup({ freeBytes: reserveBytes })
+      const { folder, withPreset, settle, translate } = yield* setup({
+        freeBytes: reserveBytes,
+      })
 
       yield* withPreset()
 
-      const run = yield* settle(yield* client.startMangaRun({ folder }))
+      const run = yield* settle(yield* translate(folder))
 
       expect(run).toMatchObject({ status: 'failed', space: { freeBytes: reserveBytes } })
     }),
   )
 
   test(
-    'counts the pages of a folder',
+    'adds the folders it can and says why it refused the rest',
     Effect.gen(function* () {
-      const { client, folder } = yield* setup()
-      const checked = yield* client.checkMangaFolder({ folder })
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const { client, folder, root, withPreset, queueWhen } = yield* setup({ silentWorker: true })
+      const empty = path.join(root, 'empty')
+      const page = path.join(folder, '1.jpg')
 
-      expect(checked).toMatchObject({ pages: 3, translatedPages: 0 })
-      expect(checked.outputFolder.endsWith('translated')).toBe(true)
+      yield* fs.makeDirectory(empty)
+      yield* withPreset()
+      yield* client.holdMangaQueue({ held: true })
+
+      const refused = yield* client.addMangaFolders({ folders: [folder, empty, page, folder] })
+
+      expect(refused).toEqual([
+        { folder: empty, message: 'The folder has no manga pages.' },
+        { folder: page, message: 'Choose a folder, not a file.' },
+        { folder, message: 'The folder is already in the queue.' },
+      ])
+
+      expect((yield* queueWhen(({ folders }) => folders.length === 0)).held).toBe(false)
+
+      expect(yield* client.addMangaFolders({ folders: [folder] })).toEqual([
+        { folder, message: 'The folder is already in the queue.' },
+      ])
+    }),
+  )
+
+  test(
+    'translates the folders one after another, in the order the user left them',
+    Effect.gen(function* () {
+      const { client, galleries, withPreset, queueWhen, finishedRuns } = yield* setup({
+        queued: ['a', 'b', 'c'],
+      })
+
+      yield* withPreset()
+
+      const waiting = yield* queueWhen(({ folders }) => folders.length === 3)
+
+      expect(waiting.held).toBe(true)
+      yield* client.moveQueuedFolder({ queuedId: 'c', to: 0 })
+      yield* client.removeQueuedFolder({ queuedId: 'a' })
+      yield* client.holdMangaQueue({ held: false })
+
+      const runs = yield* finishedRuns(2)
+
+      expect(runs.map((run) => run.folder)).toEqual([galleries.b, galleries.c])
+      expect(runs.map((run) => run.status)).toEqual(['translated', 'translated'])
+      expect(runs[0]?.cover?.endsWith('1.jpg')).toBe(true)
+      expect(yield* queueWhen(({ finished }) => finished === 0)).toMatchObject({ folders: [] })
+    }),
+  )
+
+  test(
+    'goes on with the next folder when one is gone',
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+
+      const { client, galleries, withPreset, finishedRuns } = yield* setup({ queued: ['a', 'b'] })
+
+      yield* withPreset()
+      yield* fs.remove(galleries.a ?? '', { recursive: true })
+      yield* client.holdMangaQueue({ held: false })
+
+      expect(yield* finishedRuns(2)).toMatchObject([
+        { folder: galleries.b, status: 'translated' },
+        { folder: galleries.a, status: 'failed', error: 'The folder could not be found.' },
+      ])
+    }),
+  )
+
+  test(
+    'holds the queue when the drive fills up during a folder',
+    Effect.gen(function* () {
+      const { client, galleries, withPreset, queueWhen, finishedRuns } = yield* setup({
+        queued: ['a', 'b'],
+        freeBytes: reserveBytes,
+      })
+
+      yield* withPreset()
+      yield* client.holdMangaQueue({ held: false })
+
+      expect(yield* finishedRuns(1)).toMatchObject([{ folder: galleries.a, status: 'failed' }])
+
+      const queue = yield* queueWhen(({ held }) => held)
+
+      expect(queue.folders.map((queued) => queued.folder)).toEqual([galleries.b])
+      expect(queue.problem?.space).toMatchObject({ freeBytes: reserveBytes })
+    }),
+  )
+
+  test(
+    'holds the queue when the preset is gone, and keeps the folder',
+    Effect.gen(function* () {
+      const { client, queueWhen } = yield* setup({ queued: ['a'] })
+
+      yield* client.holdMangaQueue({ held: false })
+
+      expect(yield* queueWhen(({ problem }) => problem !== undefined)).toMatchObject({
+        held: true,
+        folders: [{ id: 'a' }],
+        problem: { message: 'Choose a preset in Settings › Translation › Manga.' },
+      })
+    }),
+  )
+
+  test(
+    'retries only the pages that failed, even when runs overwrite',
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      let broken = true
+
+      const { client, folder, requests, settle, translate, withPreset, finishedRuns } =
+        yield* setup({
+          reply: (request) =>
+            broken && request.prompt.includes('text1')
+              ? 'Sorry, I cannot.'
+              : request.prompt.replaceAll(/<\|(\d+)\|>/g, '<|$1|>EN '),
+        })
+
+      yield* withPreset({ existingPages: 'overwrite', retryAttempts: 1 })
+
+      const run = yield* settle(yield* translate(folder))
+
+      expect(run).toMatchObject({ status: 'partial', pages: { done: 2, failed: 1 } })
+
+      yield* fs.makeDirectory(path.join(folder, 'translated'))
+
+      for (const page of ['1.jpg', '2.jpg', '3.jpg']) {
+        yield* fs.writeFileString(path.join(folder, 'translated', page), 'EN')
+      }
+
+      broken = false
+      yield* Ref.set(requests, [])
+      yield* client.retryMangaRun({ runId: run.id })
+
+      expect((yield* finishedRuns(2))[0]).toMatchObject({
+        status: 'translated',
+        pages: { total: 3, done: 1, skipped: 2 },
+      })
+
+      expect(yield* Ref.get(requests)).toHaveLength(1)
     }),
   )
 
@@ -263,13 +474,13 @@ describe('Manga', () => {
     Effect.gen(function* () {
       const { client, folder, withPreset } = yield* setup({ installed: false })
 
-      expect(yield* Effect.flip(client.startMangaRun({ folder }))).toMatchObject({
+      expect(yield* Effect.flip(client.addMangaFolders({ folders: [folder] }))).toMatchObject({
         field: 'presetId',
       })
 
       yield* withPreset()
 
-      expect(yield* Effect.flip(client.startMangaRun({ folder }))).toMatchObject({
+      expect(yield* Effect.flip(client.addMangaFolders({ folders: [folder] }))).toMatchObject({
         reason: 'plugin-missing',
       })
     }),
@@ -280,11 +491,14 @@ describe('Manga', () => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem
       const path = yield* Path.Path
-      const { client, folder, root, settle, withPreset } = yield* setup({ warmUntil: 'release' })
+
+      const { client, folder, root, settle, withPreset, translate } = yield* setup({
+        warmUntil: 'release',
+      })
 
       yield* withPreset()
 
-      const runId = yield* client.startMangaRun({ folder })
+      const runId = yield* translate(folder)
 
       const warming = yield* client.watchMangaRuntime().pipe(
         Stream.filter((state) => state.warming !== undefined),
@@ -316,11 +530,11 @@ describe('Manga', () => {
   test(
     'translates every page with the preset, in numbered lines',
     Effect.gen(function* () {
-      const { client, folder, requests, settle, withPreset } = yield* setup()
+      const { folder, requests, settle, withPreset, translate } = yield* setup()
 
       yield* withPreset()
 
-      const run = yield* settle(yield* client.startMangaRun({ folder }))
+      const run = yield* settle(yield* translate(folder))
       const sent = yield* Ref.get(requests)
 
       expect(run).toMatchObject({ status: 'translated', pages: { total: 3, done: 3, failed: 0 } })
@@ -340,11 +554,11 @@ describe('Manga', () => {
   test(
     'tells the user when a run finishes',
     Effect.gen(function* () {
-      const { client, folder, settle, withPreset, background } = yield* setup()
+      const { folder, settle, withPreset, background, translate } = yield* setup()
       const notices = yield* background.notices
 
       yield* withPreset()
-      yield* settle(yield* client.startMangaRun({ folder }))
+      yield* settle(yield* translate(folder))
 
       const [shown] = yield* notices.pipe(Stream.take(1), Stream.runCollect)
 
@@ -358,7 +572,7 @@ describe('Manga', () => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem
       const path = yield* Path.Path
-      const { client, root, settle, withPreset, background } = yield* setup()
+      const { root, settle, withPreset, background, translate } = yield* setup()
       const anthology = path.join(root, 'anthology')
       const notices = yield* background.notices
 
@@ -369,7 +583,7 @@ describe('Manga', () => {
 
       yield* withPreset()
 
-      const run = yield* settle(yield* client.startMangaRun({ folder: anthology }))
+      const run = yield* settle(yield* translate(anthology))
       const [shown] = yield* notices.pipe(Stream.take(1), Stream.runCollect)
 
       expect(run).toMatchObject({ status: 'translated', outputFolder: anthology })
@@ -389,13 +603,13 @@ describe('Manga', () => {
   test(
     'asks again when a reply misses lines, then gives the page up',
     Effect.gen(function* () {
-      const { client, folder, requests, settle, withPreset } = yield* setup({
+      const { folder, requests, settle, withPreset, translate } = yield* setup({
         reply: () => 'Sorry, I cannot.',
       })
 
       yield* withPreset({ retryAttempts: 2 })
 
-      const run = yield* settle(yield* client.startMangaRun({ folder }))
+      const run = yield* settle(yield* translate(folder))
 
       expect(run.status).toBe('failed')
       expect(run.pages.failed).toBe(3)
@@ -414,13 +628,13 @@ describe('Manga', () => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem
       const path = yield* Path.Path
-      const { client, folder, settle, withPreset } = yield* setup()
+      const { folder, settle, withPreset, translate } = yield* setup()
 
       yield* withPreset()
       yield* fs.makeDirectory(path.join(folder, 'translated'))
       yield* fs.writeFileString(path.join(folder, 'translated', '1.jpg'), '')
 
-      const run = yield* settle(yield* client.startMangaRun({ folder }))
+      const run = yield* settle(yield* translate(folder))
 
       expect(run.pages).toEqual({ total: 3, done: 2, failed: 0, skipped: 1 })
     }),
@@ -466,11 +680,11 @@ describe('recentPages', () => {
 
   it.live('cancels a run whose worker is still starting', () =>
     Effect.gen(function* () {
-      const { client, folder, settle, withPreset } = yield* setup({ silentWorker: true })
+      const { client, folder, settle, withPreset, translate } = yield* setup({ silentWorker: true })
 
       yield* withPreset()
 
-      const runId = yield* client.startMangaRun({ folder })
+      const runId = yield* translate(folder)
 
       yield* client.watchMangaRuntime().pipe(
         Stream.filter((state) => state.status === 'starting'),
@@ -481,7 +695,7 @@ describe('recentPages', () => {
 
       expect((yield* settle(runId).pipe(Effect.timeout('10 seconds'))).status).toBe('cancelled')
 
-      const again = yield* client.startMangaRun({ folder })
+      const again = yield* translate(folder)
 
       yield* client.cancelMangaRun({ runId: again })
 
@@ -493,7 +707,7 @@ describe('recentPages', () => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem
       const path = yield* Path.Path
-      const { client, root, requests, settle, withPreset } = yield* setup()
+      const { root, requests, settle, withPreset, translate } = yield* setup()
       const series = path.join(root, 'series')
       const earlier = path.join(series, 'translated', 'Chapter 1')
 
@@ -503,7 +717,7 @@ describe('recentPages', () => {
       yield* fs.writeFileString(path.join(series, 'Chapter 1', '1.jpg'), '')
       yield* fs.writeFileString(path.join(earlier, '1.jpg'), 'EN')
 
-      const run = yield* settle(yield* client.startMangaRun({ folder: series }))
+      const run = yield* settle(yield* translate(series))
 
       expect(run).toMatchObject({
         status: 'translated',

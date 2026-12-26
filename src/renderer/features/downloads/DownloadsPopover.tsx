@@ -37,7 +37,13 @@ import {
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '#ui/input-group'
 import { Popover, PopoverContent, PopoverTrigger } from '#ui/popover'
 import { ScrollArea } from '#ui/scroll-area'
-import { cancelMangaRunAtom, mangaRunsAtom, startMangaRunAtom } from '../manga/manga'
+import {
+  addMangaFoldersAtom,
+  cancelMangaRunAtom,
+  mangaQueueAtom,
+  mangaRunsAtom,
+  removeQueuedFolderAtom,
+} from '../manga/manga'
 import { ActiveRow } from './components/ActiveRow'
 import { ChapterStep } from './components/ChapterStep'
 import { PastRow } from './components/PastRow'
@@ -110,7 +116,9 @@ function DownloadsContent({
 }) {
   const start = useAtomSet(startDownloadAtom, { mode: 'promiseExit' })
   const previewGallery = useAtomSet(previewGalleryAtom, { mode: 'promiseExit' })
-  const startManga = useAtomSet(startMangaRunAtom, { mode: 'promiseExit' })
+  const addToManga = useAtomSet(addMangaFoldersAtom, { mode: 'promiseExit' })
+  const leaveQueue = useAtomSet(removeQueuedFolderAtom)
+  const mangaQueue = useAtomValue(mangaQueueAtom)
   const cancelManga = useAtomSet(cancelMangaRunAtom)
   const mangaRunsResult = useAtomValue(mangaRunsAtom)
   const [url, setUrl] = useState('')
@@ -126,7 +134,7 @@ function DownloadsContent({
     ? mangaRunsResult.value
     : []
 
-  const translating = mangaRuns.some((run) => run.status === 'running')
+  const queuedFolders = AsyncResult.isSuccess(mangaQueue) ? mangaQueue.value.folders : []
 
   const enabled = sources.filter((source) => settings.enabledSources.includes(source.id))
 
@@ -179,9 +187,9 @@ function DownloadsContent({
   const translate = async (folder: string) => {
     setError(undefined)
 
-    const exit = await startManga({ payload: { folder } })
+    const exit = await addToManga({ payload: { folders: [folder] } })
 
-    setError(formErrorOf(exit)?.message)
+    setError(Exit.isSuccess(exit) ? exit.value[0]?.message : formErrorOf(exit)?.message)
   }
 
   if (step !== undefined) {
@@ -296,12 +304,15 @@ function DownloadsContent({
                   (candidate) => candidate.status === 'running' && candidate.folder === job.folder,
                 )
 
+                const queued = queuedFolders.find((candidate) => candidate.folder === job.folder)
+
                 return (
                   <PastRow
                     key={job.id}
                     job={job}
                     mangaRun={run}
-                    canTranslate={!translating && job.folder !== undefined}
+                    waitsForManga={queued !== undefined}
+                    canTranslate={job.folder !== undefined}
                     onTranslate={() => {
                       if (job.folder !== undefined) {
                         void translate(job.folder)
@@ -310,6 +321,10 @@ function DownloadsContent({
                     onCancelTranslation={() => {
                       if (run !== undefined) {
                         cancelManga({ payload: { runId: run.id } })
+                      }
+
+                      if (queued !== undefined) {
+                        leaveQueue({ payload: { queuedId: queued.id } })
                       }
                     }}
                   />
