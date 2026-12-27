@@ -18,6 +18,9 @@ const commandTags: Record<string, string> = {
   'Change Name': 'name',
   'Change Nickname': 'name',
   'Change Profile': 'profile',
+  'Text Picture': 'text on screen',
+  'Set String': 'text on screen',
+  'Set Database Text': 'text on screen',
 }
 
 const systemTags: Record<string, string> = {
@@ -66,4 +69,28 @@ export const lineTag = (context: string) => {
   }
 
   return commandTags[place.replace(/\[\d+\]$/, '')] ?? ''
+}
+
+const pipe = /[|｜]/
+
+/**
+ * Drops the tag a model repeated before its translation, as it was sent or translated too. Some
+ * models answer a name with its original after the pipe, so the name before it is kept.
+ */
+export const withoutEchoedTag = (context: string, source: string, reply: string) => {
+  const tag = lineTag(context)
+
+  if (tag === '' || pipe.test(source)) {
+    return reply.startsWith(`${tag}|`) ? reply.slice(tag.length + 1) : reply
+  }
+
+  const text = reply.replace(/^\s*\|/, '')
+  const at = text.indexOf('|')
+  const rest = text.slice(at + 1)
+
+  if (at === -1) {
+    return text
+  }
+
+  return rest.trim() === '' || rest.trim() === source.trim() ? text.slice(0, at) : rest
 }

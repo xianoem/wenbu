@@ -51,7 +51,9 @@ const isFilename = (text: string) =>
 
 const isNumber = (text: string) => /^[-+]?\d+(?:\.\d+)?$/.test(text)
 
-const isPunctuation = (text: string) => !/[A-Za-z0-9぀-ヿ㐀-鿿가-힯]/.test(text)
+// A row of ー or ・ is a divider, though both sit among the kana.
+const isPunctuation = (text: string) =>
+  !/[A-Za-z0-9぀-ヿ㐀-鿿가-힯]/.test(text.replace(/[ー・]/g, ''))
 
 const isCodeLike = (text: string) => /^(?:true|false|null|none|auto|undefined)$/i.test(text)
 

@@ -9,6 +9,8 @@ import {
   type TranslationLine,
   WriteSkip,
 } from '#contract/GameTranslation'
+import { restoreEdgeCodes } from '../rpgmaker/ControlCodes'
+import { withoutEchoedTag } from '../rpgmaker/LineTag'
 import { hasCjkOrKorean, type TextEntry } from '../rpgmaker/TextEntries'
 import type { TextLocation } from '../rpgmaker/TextLocations'
 import { type DiffCounts, type DiffedLine, diffSources } from './SourceDiff'
@@ -116,15 +118,61 @@ export const requeueBrokenFormatting = Effect.gen(function* () {
   `
 })
 
+const EchoedRow = Schema.Struct({
+  game_id: Schema.String,
+  entry_id: Schema.String,
+  context: Schema.String,
+  source_text: Schema.String,
+  translated_text: Schema.String,
+})
+
+// Earlier runs kept the speaker or tag a model repeated before its translation.
+export const dropEchoedTags = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient
+
+  const rows = yield* sql`
+    SELECT game_id, entry_id, context, source_text, translated_text FROM translation_lines
+    WHERE origin = 'model' AND locked = 0 AND translated_text LIKE '%|%'
+  `.pipe(Effect.flatMap((found) => Schema.decodeUnknownEffect(Schema.Array(EchoedRow))(found)))
+
+  for (const row of rows) {
+    const kept = withoutEchoedTag(row.context, row.source_text, row.translated_text)
+
+    if (kept.trim() !== '' && kept !== row.translated_text) {
+      const text = restoreEdgeCodes(
+        row.source_text,
+        /^\s/.test(row.source_text) ? kept : kept.trimStart(),
+      )
+
+      yield* sql`
+        UPDATE translation_lines SET translated_text = ${text}, applied = 0, write_skipped = NULL
+        WHERE game_id = ${row.game_id} AND entry_id = ${row.entry_id}
+      `
+    }
+  }
+})
+
+const TranslatedText = Schema.Struct({
+  entryId: Schema.String,
+  context: Schema.String,
+  translatedText: Schema.String,
+})
+
+export type TranslatedText = typeof TranslatedText.Type
+
 export class TranslationLines extends Context.Service<
   TranslationLines,
   {
+    /** Goes up with every change to a game's lines, so work done from them can be kept until then. */
+    readonly revision: (gameId: string) => Effect.Effect<number>
+    readonly translatedTexts: (gameId: string) => Effect.Effect<ReadonlyArray<TranslatedText>>
     readonly lines: (gameId: string) => Effect.Effect<ReadonlyArray<TranslationLine>>
     readonly list: (
       gameId: string,
       filter: LineFilter,
       query: string,
       limit: number,
+      only?: ReadonlySet<string>,
     ) => Effect.Effect<{ readonly lines: ReadonlyArray<TranslationLine>; readonly total: number }>
     readonly counts: (gameId: string) => Effect.Effect<Omit<LineCounts, 'tooLong'>>
     readonly line: (gameId: string, entryId: string) => Effect.Effect<TranslationLine | undefined>
@@ -170,6 +218,29 @@ export class TranslationLines extends Context.Service<
     TranslationLines,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient
+      const revisions = new Map<string, number>()
+
+      const revision = (gameId: string) => Effect.sync(() => revisions.get(gameId) ?? 0)
+
+      const changing =
+        <Args extends ReadonlyArray<unknown>, A>(
+          write: (gameId: string, ...args: Args) => Effect.Effect<A>,
+        ) =>
+        (gameId: string, ...args: Args) =>
+          write(gameId, ...args).pipe(
+            Effect.ensuring(
+              Effect.sync(() => revisions.set(gameId, (revisions.get(gameId) ?? 0) + 1)),
+            ),
+          )
+
+      const translatedTexts = SqlSchema.findAll({
+        Request: Schema.String,
+        Result: TranslatedText,
+        execute: (gameId) => sql`
+          SELECT entry_id AS "entryId", context, translated_text AS "translatedText"
+          FROM translation_lines WHERE game_id = ${gameId} AND translated_text IS NOT NULL
+        `,
+      })
 
       const findLines = SqlSchema.findAll({
         Request: Schema.String,
@@ -196,7 +267,12 @@ export class TranslationLines extends Context.Service<
           Effect.orDie,
         )
 
-      const matching = (gameId: string, filter: LineFilter, query: string) => {
+      const matching = (
+        gameId: string,
+        filter: LineFilter,
+        query: string,
+        only: ReadonlySet<string> | undefined,
+      ) => {
         const terms = termsOf(query).map((term) => `%${escapeLike(term)}%`)
 
         const search =
@@ -213,10 +289,16 @@ export class TranslationLines extends Context.Service<
                 ),
               )}`
 
+        const among =
+          only === undefined
+            ? sql``
+            : sql`AND entry_id IN (SELECT value FROM json_each(${JSON.stringify([...only])}))`
+
         return sql`
           FROM translation_lines
           WHERE game_id = ${gameId}
           ${sql.unsafe(filterClauses[filter])}
+          ${among}
           ${search}
         `
       }
@@ -226,8 +308,9 @@ export class TranslationLines extends Context.Service<
         filter: LineFilter,
         query: string,
         limit: number,
+        only?: ReadonlySet<string>,
       ) {
-        const where = matching(gameId, filter, query)
+        const where = matching(gameId, filter, query, only)
 
         const page = yield* rowsOf(
           sql`SELECT ${sql.unsafe(columns)} ${where} ORDER BY file, rowid LIMIT ${limit}`,
@@ -505,26 +588,28 @@ export class TranslationLines extends Context.Service<
         Effect.orDie(sql`DELETE FROM translation_lines WHERE game_id = ${gameId}`)
 
       return TranslationLines.of({
+        revision,
+        translatedTexts: (gameId) => Effect.orDie(translatedTexts(gameId)),
         lines,
         list,
         counts,
         line,
         before,
         sameSource,
-        saveModelTranslation,
+        saveModelTranslation: changing(saveModelTranslation),
         hasLines,
-        reconcile,
-        saveTranslations,
+        reconcile: changing(reconcile),
+        saveTranslations: changing(saveTranslations),
         pending,
         translations,
-        markApplied,
-        markSkipped,
+        markApplied: changing(markApplied),
+        markSkipped: changing(markSkipped),
         changedLines,
-        setChangeAction,
-        clearChanges,
-        edit,
-        setLocked,
-        remove,
+        setChangeAction: changing(setChangeAction),
+        clearChanges: changing(clearChanges),
+        edit: changing(edit),
+        setLocked: changing(setLocked),
+        remove: changing(remove),
       })
     }),
   )

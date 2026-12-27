@@ -8,6 +8,7 @@ import {
   Option,
   Schedule,
   Schema,
+  Semaphore,
   Stream,
   Struct,
   SubscriptionRef,
@@ -33,6 +34,7 @@ import {
 } from '#contract/GameTranslation'
 import { type Game, isTranslatable } from '#contract/Library'
 import type { ModelPrice } from '#contract/Llm'
+import type { GlossaryEstimate } from '#contract/GameGlossary'
 import { Background, type Notice } from '../background/Background'
 import { LlmBatches } from '../llm/LlmBatches'
 import { type Completion, LlmClientError, type PresetDescription } from '../llm/LlmClient'
@@ -62,6 +64,7 @@ import { appliedTranslations } from './TranslationLines'
 import {
   asTranslationError,
   count,
+  encodeJson,
   failed,
   readableError,
   type TranslationShared,
@@ -74,6 +77,12 @@ const RunRow = Schema.Struct({ run: Schema.fromJsonString(TranslationRun) })
 const encodeRun = Schema.encodeEffect(Schema.fromJsonString(TranslationRun))
 
 const noteLimit = 20
+
+interface ScopeEstimate {
+  readonly total: ReturnType<typeof estimateCost>
+  readonly lines: number
+  readonly glossary: Option.Option<GlossaryEstimate>
+}
 
 const errorNotes = (errors: ReadonlyMap<string, number>) =>
   [...errors].map(([message, times]) =>
@@ -1043,16 +1052,18 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
     yield* update(gameId, (run) => TranslationRun.make({ ...run, spendLimit: limit }))
   })
 
-  const estimate = Effect.fn('GameTranslation.estimate')(function* (
-    gameId: string,
-    scope: TranslationScope,
+  const estimates = new Map<
+    string,
+    { readonly key: string; readonly scopes: Record<TranslationScope, ScopeEstimate> }
+  >()
+
+  const estimating = yield* Semaphore.make(1)
+
+  const estimateScopes = Effect.fnUntraced(function* (
+    game: Game,
+    settings: TranslationSettings,
+    price: ModelPrice | undefined,
   ) {
-    const game = yield* gameOf(gameId)
-
-    const saved = yield* getSettings
-    const preset = yield* describePreset(saved)
-    const settings = fitBatches(saved, preset.maxOutputTokens)
-
     const prepared = prepareEntries(
       yield* gameData
         .originalLocations(game)
@@ -1061,7 +1072,7 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
       yield* gameData.protectedText(game),
     )
 
-    const stored = yield* lines.lines(gameId)
+    const stored = yield* lines.lines(game.id)
 
     const inFiles =
       stored.length === 0 && game.translation !== 'original'
@@ -1074,15 +1085,6 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
     const translatedInFiles = new Set(inFiles.map((found) => found.entryId))
 
     const diff = diffSources(stored, prepared.entries)
-
-    const pending =
-      stored.length === 0
-        ? new Set(
-            prepared.entries
-              .map((entry) => entry.id)
-              .filter((entryId) => !translatedInFiles.has(entryId)),
-          )
-        : pendingOf(diff, scope)
 
     const textInFiles = new Map(inFiles.map((found) => [found.entryId, found.text]))
 
@@ -1100,34 +1102,98 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
       })),
     )
 
-    const wanted = prepared.items.flatMap((item) => {
-      const entryIds = item.entryIds.filter((entryId) => pending.has(entryId))
-
-      return entryIds.length === 0 ? [] : [{ ...item, entryIds }]
-    })
-
-    const { remaining: items } = reuseFinished(wanted, finished)
     const earlierLinesOf = earlierLinesIn(prepared.entries)
 
-    const cost = estimateCost(settings, items, preset.price, (batch) =>
-      batchPrompt(settings, batch, earlierLinesOf(batch)),
-    )
+    const scopeOf = Effect.fnUntraced(function* (scope: TranslationScope) {
+      const pending =
+        stored.length === 0
+          ? new Set(
+              prepared.entries
+                .map((entry) => entry.id)
+                .filter((entryId) => !translatedInFiles.has(entryId)),
+            )
+          : pendingOf(diff, scope)
 
-    // A failing glossary estimate must not take away the estimate the panel shows today.
-    const withGlossary = yield* glossary
-      .estimate(game, settings, prepared.entries, items, preset.price, cost)
-      .pipe(
-        Effect.tapError((error) =>
-          Effect.logWarning('Game glossary estimate failed').pipe(
-            Effect.annotateLogs({ game: gameId, error: error.message }),
-          ),
-        ),
-        Effect.option,
+      const wanted = prepared.items.flatMap((item) => {
+        const entryIds = item.entryIds.filter((entryId) => pending.has(entryId))
+
+        return entryIds.length === 0 ? [] : [{ ...item, entryIds }]
+      })
+
+      const { remaining: items } = reuseFinished(wanted, finished)
+
+      const cost = estimateCost(settings, items, price, (batch) =>
+        batchPrompt(settings, batch, earlierLinesOf(batch)),
       )
 
-    const glossaryOn = Option.exists(withGlossary, (found) => found.summary.enabled)
+      // A failing glossary estimate must not take away the estimate the panel shows today.
+      const withGlossary = yield* glossary
+        .estimate(game, settings, prepared.entries, items, price, cost)
+        .pipe(
+          Effect.tapError((error) =>
+            Effect.logWarning('Game glossary estimate failed').pipe(
+              Effect.annotateLogs({ game: game.id, error: error.message }),
+            ),
+          ),
+          Effect.option,
+        )
 
-    const total = glossaryOn && Option.isSome(withGlossary) ? withGlossary.value.withGlossary : cost
+      const glossaryOn = Option.exists(withGlossary, (found) => found.summary.enabled)
+
+      const total =
+        glossaryOn && Option.isSome(withGlossary) ? withGlossary.value.withGlossary : cost
+
+      return {
+        total,
+        lines: pending.size,
+        glossary: Option.map(withGlossary, (found) => found.summary),
+      } satisfies ScopeEstimate
+    })
+
+    return { missing: yield* scopeOf('missing'), changed: yield* scopeOf('changed') }
+  })
+
+  /** Reading a whole game takes seconds, so its estimates are kept until something they use changes. */
+  const scopesOf = Effect.fnUntraced(function* (
+    game: Game,
+    settings: TranslationSettings,
+    price: ModelPrice | undefined,
+  ) {
+    const key = yield* Effect.orDie(
+      encodeJson([
+        yield* lines.revision(game.id),
+        yield* gameData.originalStamp(game).pipe(Effect.mapError((error) => failed(error.message))),
+        game.translation,
+        settings,
+        price ?? null,
+        yield* glossary.get(game.id),
+      ]),
+    )
+
+    const known = estimates.get(game.id)
+
+    if (known?.key === key) {
+      return known.scopes
+    }
+
+    const scopes = yield* estimateScopes(game, settings, price)
+
+    estimates.set(game.id, { key, scopes })
+
+    return scopes
+  }, estimating.withPermits(1))
+
+  const estimate = Effect.fn('GameTranslation.estimate')(function* (
+    gameId: string,
+    scope: TranslationScope,
+  ) {
+    const game = yield* gameOf(gameId)
+
+    const saved = yield* getSettings
+    const preset = yield* describePreset(saved)
+    const settings = fitBatches(saved, preset.maxOutputTokens)
+    const found = (yield* scopesOf(game, settings, preset.price))[scope]
+    const { total } = found
 
     const { offPeak, batchPriceShare } = preset
 
@@ -1151,9 +1217,9 @@ export const makeTranslationRuns = Effect.fnUntraced(function* (
                 : { costUsd: scaled(total.costUsd, batchPriceShare) },
           }),
       ...(preset.thinking === true ? { thinking: true } : {}),
-      lines: pending.size,
+      lines: found.lines,
       ...(preset.price === undefined ? {} : { price: preset.price }),
-      ...(Option.isSome(withGlossary) ? { glossary: withGlossary.value.summary } : {}),
+      ...(Option.isSome(found.glossary) ? { glossary: found.glossary.value } : {}),
     }
   })
 

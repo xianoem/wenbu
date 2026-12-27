@@ -232,14 +232,18 @@ const splitToWidth = (word: string, fits: (text: string) => boolean) => {
 
 const wrapToWidth = (line: string, maxWidth: number, engine: GameEngine) => {
   const fits = (text: string) => exactWidth(text, emSizeOf(engine), engine) <= maxWidth
+  const words = line.split(/\s+/).filter((word) => word !== '')
+  const whole = words.join(' ')
+
+  // Most lines fit as they are, and measuring one word at a time is slow for a whole game.
+  if (whole === '' || fits(whole)) {
+    return whole === '' ? [] : [whole]
+  }
+
   const lines: Array<string> = []
   let current = ''
 
-  for (const word of line.trim().split(/\s+/)) {
-    if (word === '') {
-      continue
-    }
-
+  for (const word of words) {
     const candidate = current === '' ? word : `${current} ${word}`
 
     if (fits(candidate)) {

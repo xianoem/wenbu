@@ -17,6 +17,16 @@ import { composeMessage, parseMessage, type WolfMessage } from './WolfMessage'
 const message = 101
 const choices = 102
 
+const setString = 122
+
+const picture = 150
+
+const setDatabase = 250
+
+const jumpToLabel = 213
+
+const callEventByName = 300
+
 /** Where a message keeps its parts while Wenbu works on it; never written to the game. */
 const partsKey = 'wenbu'
 
@@ -38,8 +48,16 @@ const databaseTypes: ReadonlyArray<readonly [string, CoverageKey]> = [
   ['用語設定', 'systemTerms'],
 ]
 
-/** Commands whose text names something the game looks up, so it must not change. */
-const lookupCodes = new Set([112, 212, 213, 250, 300])
+/** The game's own working values, which hold notes and settings instead of text players read. */
+const systemType = /^(?:×|基本(?:ｼｽﾃﾑ|システム))/
+
+/** The database players' text is in, and the one that changes as they play. */
+const databaseFiles = new Set(['db/DataBase.json', 'db/CDataBase.json'])
+
+/** Commands that compare a text or name an event by it, so the text must not change. */
+const lookupCodes = new Set([112, callEventByName])
+
+const labelCodes = new Set([212, jumpToLabel])
 
 const entriesOf = (value: RpgData | undefined) =>
   isDataArray(value) ? value.map((item, index) => [index, item] as const) : []
@@ -54,6 +72,35 @@ const codeOf = (command: RpgData | undefined) =>
   isDataObject(command) && Predicate.isNumber(command['code']) ? command['code'] : undefined
 
 const isPath = (text: string) => /[\\/]/.test(text) && /\.[A-Za-z0-9]{2,4}$/.test(text)
+
+const hasCjk = (text: string) => /[぀-ヿ㐀-鿿]/.test(text)
+
+/** Events also build file names out of strings, like `Picture/顔_` before a number. */
+const isShownText = (text: RpgData | undefined) =>
+  Predicate.isString(text) && hasCjk(text) && !isPath(text) && !/^[A-Za-z_]+\//.test(text)
+
+/** A picture command shows a file, a text or a window; bits 4 to 7 of its first number say which. */
+const isTextPicture = (command: RpgDataObject) => {
+  const args = command['intArgs']
+  const options = isDataArray(args) ? args[0] : undefined
+
+  return Predicate.isNumber(options) && (options & 0xf) === 0 && ((options >> 4) & 0xf) === 2
+}
+
+/** Says which text on screen a command holds besides messages and choices. */
+const shownTextOf = (command: RpgDataObject) => {
+  const code = codeOf(command)
+
+  if (code === picture) {
+    return isTextPicture(command) ? 'Text Picture' : undefined
+  }
+
+  if (code === setString) {
+    return 'Set String'
+  }
+
+  return code === setDatabase ? 'Set Database Text' : undefined
+}
 
 interface CommandList {
   readonly list: RpgData | undefined
@@ -303,7 +350,17 @@ const eventLocations = (file: string, data: RpgData) =>
         )
       }
 
-      return []
+      const kind = shownTextOf(command)
+      const [text] = stringArgsOf(command)
+
+      return kind === undefined || !isShownText(text)
+        ? []
+        : [
+            location(file, [...at, 'stringArgs', 0], `${context} -> ${kind}`, text, [
+              'systemTerms',
+              lists.place,
+            ]),
+          ]
     }),
   )
 
@@ -315,12 +372,19 @@ const recordName = (record: RpgData) =>
 
 const databaseLocations = (file: string, data: RpgData) =>
   fieldsOf(data).flatMap(({ type, record, field, pointer }) => {
-    const coverage = coverageOf(type)
+    const known = file === 'db/DataBase.json' ? coverageOf(type) : undefined
     const value = isDataObject(field) ? field['value'] : undefined
 
-    if (coverage === undefined || !Predicate.isString(value) || isPath(value)) {
+    if (!Predicate.isString(value) || isPath(value)) {
       return []
     }
+
+    // Games add types of their own, whose other values can be settings.
+    if (known === undefined && (!isShownText(value) || systemType.test(typeName(type)))) {
+      return []
+    }
+
+    const coverage = known ?? 'systemTerms'
 
     const context = `${file} -> ${typeName(type)}[${pointer[3]}] ${recordName(record)}.${fieldName(field)}`
 
@@ -329,7 +393,7 @@ const databaseLocations = (file: string, data: RpgData) =>
 
 /** The text of one WolfTL dump file that players can read. */
 export const wolfTextLocations = (file: string, data: RpgData): ReadonlyArray<TextLocation> => {
-  if (file === 'db/DataBase.json') {
+  if (databaseFiles.has(file)) {
     return databaseLocations(file, data)
   }
 
@@ -338,34 +402,62 @@ export const wolfTextLocations = (file: string, data: RpgData): ReadonlyArray<Te
 
 const commonEventName = (file: string) => /^common\/\d+_(.+)\.json$/.exec(file)?.[1]
 
-const hasCjk = (text: string) => /[぀-ヿ㐀-鿿]/.test(text)
-
 /** Names that events look things up by, and the files the game draws or plays. */
 export const wolfProtectedText = (
   files: ReadonlyArray<readonly [string, RpgData]>,
 ): ProtectedText => {
   const codeNames = new Set<string>()
+  const labels = new Set<string>()
+  const eventNames = new Set<string>()
   const assetNames = new Set<string>()
+  let jumpsByValue = false
+  let callsByValue = false
 
   for (const [file, data] of files) {
     const eventName = commonEventName(file)
 
     if (eventName !== undefined && hasCjk(eventName)) {
-      codeNames.add(eventName)
+      eventNames.add(eventName)
     }
 
     for (const lists of commandLists(file, data)) {
       for (const [, command] of entriesOf(lists.list)) {
         const code = codeOf(command)
 
-        for (const arg of stringArgsOf(command)) {
+        for (const [slot, arg] of stringArgsOf(command).entries()) {
           if (!Predicate.isString(arg)) {
             continue
           }
 
           if (isPath(arg)) {
             assetNames.add(assetNameOf(arg))
-          } else if (code !== undefined && lookupCodes.has(code) && hasCjk(arg)) {
+            continue
+          }
+
+          if (code === jumpToLabel && arg.startsWith('\\')) {
+            jumpsByValue = true
+          }
+
+          if (code === callEventByName && slot === 0) {
+            callsByValue ||= arg.startsWith('\\')
+
+            if (hasCjk(arg)) {
+              eventNames.add(arg.trim())
+            }
+
+            continue
+          }
+
+          if (code === undefined || !hasCjk(arg)) {
+            continue
+          }
+
+          if (labelCodes.has(code)) {
+            labels.add(arg.trim())
+          }
+
+          // A database command names its type, record and field; only a record's name is also a value.
+          if (lookupCodes.has(code) || (code === setDatabase && slot === 2)) {
             codeNames.add(arg.trim())
           }
         }
@@ -373,7 +465,15 @@ export const wolfProtectedText = (
     }
   }
 
-  return { codeNames, assetNames }
+  // A label or event is only looked up by a value when a command reads its name from one.
+  return {
+    codeNames: new Set([
+      ...codeNames,
+      ...(jumpsByValue ? labels : []),
+      ...(callsByValue ? eventNames : []),
+    ]),
+    assetNames,
+  }
 }
 
 /** Measures a game's message window from the bodies of its original messages. */
@@ -389,7 +489,7 @@ export const wolfWindowOf = (locations: ReadonlyArray<TextLocation>) =>
 
 /** WolfTL dump files that hold the game's dialogue or its database names. */
 export const isWolfTextFile = (file: string) =>
-  /^(?:mps|common)\/.+\.json$/.test(file) || file === 'db/DataBase.json'
+  /^(?:mps|common)\/.+\.json$/.test(file) || databaseFiles.has(file)
 
 /** Who says each message, by the place of its body, read from the speaker line above it. */
 export const wolfSpeakers = (file: string, data: RpgData) =>

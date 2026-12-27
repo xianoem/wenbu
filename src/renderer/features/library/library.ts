@@ -95,16 +95,19 @@ export const saveGameGlossaryEntryAtom = Core.mutation('saveGameGlossaryEntry')
 
 export const removeGameGlossaryEntryAtom = Core.mutation('removeGameGlossaryEntry')
 
+// Kept for a while, so coming back to a game shows its last run at once.
 export const latestRunAtom = Atom.family((gameId: string) =>
-  Core.runtime.atom(
-    Stream.unwrap(
-      Effect.gen(function* () {
-        const client = yield* Core
+  Core.runtime
+    .atom(
+      Stream.unwrap(
+        Effect.gen(function* () {
+          const client = yield* Core
 
-        return client('watchTranslation', { gameId })
-      }),
-    ),
-  ),
+          return client('watchTranslation', { gameId })
+        }),
+      ),
+    )
+    .pipe(Atom.setIdleTTL('10 minutes')),
 )
 
 const tints = ['violet', 'teal', 'amber', 'slate'] as const

@@ -2,7 +2,7 @@ import { Effect, Predicate, Schema } from 'effect'
 import type { TranslationSettings } from '#contract/GameTranslation'
 import { formattingProblems } from '../rpgmaker/ApplyTranslations'
 import { promptTextOf, restoreEdgeCodes } from '../rpgmaker/ControlCodes'
-import { lineTag } from '../rpgmaker/LineTag'
+import { lineTag, withoutEchoedTag } from '../rpgmaker/LineTag'
 import type { TranslationItem } from '../rpgmaker/TextEntries'
 import { type EarlierLines, sceneOf } from './Scenes'
 
@@ -87,7 +87,7 @@ export const instructionsOf = (
 ) => [
   `Detect the language of the game text, then translate it into ${settings.targetLanguage}.`,
   'Each line is number|tag|text, in the order of the game. The tag says who speaks or what the text is, and is empty when that is not known.',
-  'Reply with one line for each number, written as number|translation, and nothing else.',
+  'Reply with one line for each number, written as number|translation without the tag, and nothing else.',
   `Keep control codes (like \\C[2], \\N[1], \\cself[8] or the \\n<> around a name), placeholders (like %1) and line breaks. ${lineBreakRule}`,
   ...(earlier.size === 0 ? [] : [earlierRule]),
 ]
@@ -189,12 +189,6 @@ export const parseJsonReply = Effect.fnUntraced(function* (
   return acceptedTranslations(batch, settings, (index) => values[String(index + 1)])
 })
 
-const withoutEchoedTag = (item: TranslationItem, text: string) => {
-  const tag = `${lineTag(item.context)}|`
-
-  return text.startsWith(tag) ? text.slice(tag.length) : text
-}
-
 const printedCode = /\\[NPV]\[\d+\]$/i
 
 const startsMidSentence = (source: string) => {
@@ -204,7 +198,7 @@ const startsMidSentence = (source: string) => {
 }
 
 const cleanLine = (item: TranslationItem, line: string) => {
-  const text = withoutEchoedTag(item, line)
+  const text = withoutEchoedTag(item.context, item.src, line)
     .trimEnd()
     .replaceAll(lineBreak, item.src.includes('\r\n') ? '\r\n' : '\n')
 

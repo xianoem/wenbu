@@ -3,7 +3,7 @@ import * as SqliteMigrator from '@effect/sql-sqlite-node/SqliteMigrator'
 import { Effect, Layer } from 'effect'
 import { SqlClient } from 'effect/sql'
 import { backfillFromRuns } from '../llm/UsageLog'
-import { requeueBrokenFormatting } from '../translation/TranslationLines'
+import { dropEchoedTags, requeueBrokenFormatting } from '../translation/TranslationLines'
 
 const migrations = SqliteMigrator.fromRecord({
   '0001_llm': Effect.gen(function* () {
@@ -870,6 +870,18 @@ const migrations = SqliteMigrator.fromRecord({
         game_id TEXT NOT NULL REFERENCES games(id),
         settings TEXT NOT NULL,
         batch TEXT
+      )
+    `
+  }),
+  '0036_drop_echoed_tags': dropEchoedTags,
+  '0037_translation_line_indexes': Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient
+
+    yield* sql`CREATE INDEX translation_lines_by_file ON translation_lines (game_id, file)`
+
+    yield* sql`
+      CREATE INDEX translation_lines_by_state ON translation_lines (
+        game_id, locked, change, origin, applied, write_skipped, (translated_text IS NULL)
       )
     `
   }),

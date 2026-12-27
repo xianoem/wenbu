@@ -2205,7 +2205,7 @@ const requestFor = (line: string) =>
   [
     'Detect the language of the game text, then translate it into English.',
     'Each line is number|tag|text, in the order of the game. The tag says who speaks or what the text is, and is empty when that is not known.',
-    'Reply with one line for each number, written as number|translation, and nothing else.',
+    'Reply with one line for each number, written as number|translation without the tag, and nothing else.',
     'Keep control codes (like \\C[2], \\N[1], \\cself[8] or the \\n<> around a name), placeholders (like %1) and line breaks. ⏎ is a line break inside a text.',
     ...(line.startsWith('-|')
       ? [

@@ -6,7 +6,12 @@ import type { TranslationLine } from '#contract/GameTranslation'
 import type { TextEntry } from '../rpgmaker/TextEntries'
 import type { TextLocation } from '../rpgmaker/TextLocations'
 import * as Database from '../platform/Database'
-import { appliedTranslations, requeueBrokenFormatting, TranslationLines } from './TranslationLines'
+import {
+  appliedTranslations,
+  dropEchoedTags,
+  requeueBrokenFormatting,
+  TranslationLines,
+} from './TranslationLines'
 
 const TestLayer = TranslationLines.layer.pipe(
   Layer.provideMerge(Database.layer(':memory:')),
@@ -195,6 +200,59 @@ describe('TranslationLines', () => {
         'broken-formatting',
         'source-mismatch',
       ])
+    }).pipe(Effect.provide(TestLayer)),
+  )
+
+  it.effect('takes repeated speakers out of saved translations, but not out of locked lines', () =>
+    Effect.gen(function* () {
+      const store = yield* TranslationLines
+      const said = { ...hello, src: '\\F[1]こんにちは', context: 'Show Text, said by エマ' }
+      const locked = { ...bye, context: 'Show Text, said by エマ' }
+      const ids = [said.id, locked.id]
+
+      yield* addGame('game')
+      yield* store.reconcile('game', [said, locked])
+
+      yield* store.saveTranslations('game', [
+        { entryId: said.id, text: '\\F[1]Emma|Hello' },
+        { entryId: locked.id, text: 'Emma|Bye' },
+      ])
+
+      yield* store.markApplied('game', ids)
+      yield* store.setLocked('game', locked.id, true)
+      yield* dropEchoedTags
+
+      expect(
+        (yield* store.lines('game')).map((line) => [line.translatedText, line.applied]),
+      ).toEqual([
+        ['\\F[1]Hello', false],
+        ['Emma|Bye', true],
+      ])
+    }).pipe(Effect.provide(TestLayer)),
+  )
+
+  it.effect('goes to a new revision with every change, and lists only the lines asked for', () =>
+    Effect.gen(function* () {
+      const store = yield* TranslationLines
+
+      yield* addGame('game')
+      yield* store.reconcile('game', [hello, bye])
+
+      const before = yield* store.revision('game')
+
+      yield* store.lines('game')
+      expect(yield* store.revision('game')).toBe(before)
+
+      yield* store.edit('game', hello.id, 'Hello')
+      expect(yield* store.revision('game')).toBe(before + 1)
+
+      expect(yield* store.translatedTexts('game')).toEqual([
+        { entryId: hello.id, context: hello.context, translatedText: 'Hello' },
+      ])
+
+      const page = yield* store.list('game', 'all', '', 10, new Set([bye.id]))
+
+      expect([page.total, page.lines.map((line) => line.entryId)]).toEqual([1, [bye.id]])
     }).pipe(Effect.provide(TestLayer)),
   )
 })

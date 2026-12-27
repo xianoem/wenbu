@@ -20,12 +20,10 @@ import type { GameGlossaryFlow } from './GameGlossaryFlow'
 import { earlierLinesIn } from './Scenes'
 import { failed, readableError, type TranslationShared } from './TranslationShared'
 
-const everyLine = 1_000_000_000
-
 /** Lines sent to the model in one request to shorten them. */
 const shortenBatchSize = 20
 
-const isTooLong = (game: Game, line: TranslationLine) =>
+const isTooLong = (game: Game, line: Pick<TranslationLine, 'context' | 'translatedText'>) =>
   line.translatedText !== undefined &&
   fitOf(game.engine, line.context, line.translatedText, game.text?.window)?.status === 'too-long'
 
@@ -60,6 +58,70 @@ const unlocked = (line: TranslationLine, action: string) =>
 export const makeLineReview = (shared: TranslationShared, glossary: GameGlossaryFlow) => {
   const { lines, llm, gameOf, getSettings, describePreset, ensureLines, lineOf } = shared
 
+  const measured = new Map<
+    string,
+    {
+      readonly revision: number
+      readonly window: Game['text']
+      readonly ids: ReadonlySet<string>
+    }
+  >()
+
+  const sameWindow = (left: Game['text'], right: Game['text']) =>
+    left?.window?.width === right?.window?.width && left?.window?.lines === right?.window?.lines
+
+  /** Measuring every line of a game takes seconds, so the result is kept until a line changes. */
+  const tooLongIds = Effect.fnUntraced(function* (game: Game) {
+    const revision = yield* lines.revision(game.id)
+    const known = measured.get(game.id)
+
+    if (known?.revision === revision && sameWindow(known.window, game.text)) {
+      return known.ids
+    }
+
+    const ids = new Set(
+      (yield* lines.translatedTexts(game.id))
+        .filter((line) => isTooLong(game, line))
+        .map((line) => line.entryId),
+    )
+
+    measured.set(game.id, { revision, window: game.text, ids })
+
+    return ids
+  })
+
+  /** Runs a change to one line, and measures only that line again. */
+  const changingLine = Effect.fnUntraced(function* <A>(
+    gameId: string,
+    entryId: string,
+    change: Effect.Effect<A>,
+  ) {
+    const known = measured.get(gameId)
+    const current = known?.revision === (yield* lines.revision(gameId))
+    const result = yield* change
+    const revision = yield* lines.revision(gameId)
+
+    if (known === undefined || !current || revision !== known.revision + 1) {
+      return result
+    }
+
+    const game = yield* gameOf(gameId)
+    const line = yield* lines.line(gameId, entryId)
+    const ids = new Set(known.ids)
+
+    ids.delete(entryId)
+
+    if (line !== undefined && isTooLong(game, line)) {
+      ids.add(entryId)
+    }
+
+    if (sameWindow(known.window, game.text)) {
+      measured.set(gameId, { ...known, revision, ids })
+    }
+
+    return result
+  })
+
   const listLines = Effect.fn('GameTranslation.listLines')(function* (request: {
     readonly gameId: string
     readonly filter: LineFilter
@@ -70,28 +132,15 @@ export const makeLineReview = (shared: TranslationShared, glossary: GameGlossary
 
     yield* ensureLines(game)
 
-    const tooLong = new Set(
-      (yield* lines.lines(request.gameId))
-        .filter((line) => isTooLong(game, line))
-        .map((line) => line.entryId),
-    )
-
+    const tooLong = yield* tooLongIds(game)
     const counts = { ...(yield* lines.counts(request.gameId)), tooLong: tooLong.size }
 
-    if (request.filter !== 'too-long') {
-      const page = yield* lines.list(request.gameId, request.filter, request.query, request.limit)
+    const page =
+      request.filter === 'too-long'
+        ? yield* lines.list(request.gameId, 'all', request.query, request.limit, tooLong)
+        : yield* lines.list(request.gameId, request.filter, request.query, request.limit)
 
-      return { ...page, counts }
-    }
-
-    const matching = (yield* lines.list(
-      request.gameId,
-      'all',
-      request.query,
-      everyLine,
-    )).lines.filter((line) => tooLong.has(line.entryId))
-
-    return { lines: matching.slice(0, request.limit), total: matching.length, counts }
+    return { ...page, counts }
   })
 
   const ask = Effect.fnUntraced(function* (
@@ -140,7 +189,7 @@ export const makeLineReview = (shared: TranslationShared, glossary: GameGlossary
     }
 
     for (const [entryId, text] of kept) {
-      yield* lines.saveModelTranslation(gameId, entryId, text)
+      yield* changingLine(gameId, entryId, lines.saveModelTranslation(gameId, entryId, text))
     }
 
     return kept.length
@@ -164,7 +213,7 @@ export const makeLineReview = (shared: TranslationShared, glossary: GameGlossary
       return yield* failed(noAnswer)
     }
 
-    yield* lines.saveModelTranslation(gameId, item.id, text)
+    yield* changingLine(gameId, item.id, lines.saveModelTranslation(gameId, item.id, text))
 
     return yield* lineOf(gameId, item.id)
   })
@@ -250,7 +299,7 @@ export const makeLineReview = (shared: TranslationShared, glossary: GameGlossary
       return yield* Effect.failCause(firstFailure)
     }
 
-    return { shortened, tooLong: (yield* tooLongLines(game)).length }
+    return { shortened, tooLong: (yield* tooLongIds(game)).size }
   })
 
   const getLine = Effect.fn('GameTranslation.getLine')(function* (gameId: string, entryId: string) {
@@ -279,7 +328,7 @@ export const makeLineReview = (shared: TranslationShared, glossary: GameGlossary
       })
     }
 
-    yield* lines.edit(gameId, entryId, text)
+    yield* changingLine(gameId, entryId, lines.edit(gameId, entryId, text))
 
     return yield* lineOf(gameId, entryId)
   })
@@ -290,7 +339,7 @@ export const makeLineReview = (shared: TranslationShared, glossary: GameGlossary
     locked: boolean,
   ) {
     yield* lineOf(gameId, entryId)
-    yield* lines.setLocked(gameId, entryId, locked)
+    yield* changingLine(gameId, entryId, lines.setLocked(gameId, entryId, locked))
 
     return yield* lineOf(gameId, entryId)
   })

@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest'
-import { lineTag } from './LineTag'
+import { lineTag, withoutEchoedTag } from './LineTag'
 
 describe('lineTag', () => {
   it('leaves plain dialogue without a tag', () => {
@@ -32,5 +32,29 @@ describe('lineTag', () => {
 
   it('keeps the type and field of a WOLF database value', () => {
     expect(lineTag('db/DataBase.json -> 技能[3] ファイア Lv.2.説明[2行まで]')).toBe('技能 説明')
+  })
+})
+
+describe('withoutEchoedTag', () => {
+  const said = 'common/1_会話.json -> commands[2] -> Show Text, said by エマ'
+  const name = 'common/1_会話.json -> commands[2] -> Speaker Name'
+  const plain = 'common/1_会話.json -> commands[2] -> Show Text'
+
+  it('drops the tag as it was sent, translated or after an empty one', () => {
+    expect(withoutEchoedTag(said, '行こう。', "エマ|Let's go.")).toBe("Let's go.")
+    expect(withoutEchoedTag(said, '行こう。', "Emma|Let's go.")).toBe("Let's go.")
+    expect(withoutEchoedTag(said, '行こう。', "|Emma|Let's go.")).toBe("Let's go.")
+    expect(withoutEchoedTag(name, 'エマ', 'name|Emma')).toBe('Emma')
+  })
+
+  it('keeps a name answered together with its original', () => {
+    expect(withoutEchoedTag(name, '正宗', 'Masamune|正宗')).toBe('Masamune')
+    expect(withoutEchoedTag(name, '店員', 'Clerk|')).toBe('Clerk')
+  })
+
+  it('leaves a pipe that belongs to the text', () => {
+    expect(withoutEchoedTag(plain, 'はい', 'Yes | sir')).toBe('Yes | sir')
+    expect(withoutEchoedTag(said, '上|下', 'Up|Down')).toBe('Up|Down')
+    expect(withoutEchoedTag(said, '上|下', 'エマ|Up|Down')).toBe('Up|Down')
   })
 })

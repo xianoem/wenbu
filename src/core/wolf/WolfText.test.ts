@@ -8,11 +8,16 @@ import {
   wolfWindowOf,
 } from './WolfText'
 
-const command = (code: number, stringArgs: ReadonlyArray<string>, index: number) => ({
+const command = (
+  code: number,
+  stringArgs: ReadonlyArray<string>,
+  index: number,
+  intArgs: ReadonlyArray<number> = [0],
+) => ({
   code,
   codeStr: 'Command',
   stringArgs: [...stringArgs],
-  intArgs: [0],
+  intArgs: [...intArgs],
   index,
 })
 
@@ -113,6 +118,57 @@ describe('wolfTextLocations', () => {
   })
 })
 
+describe('text outside messages', () => {
+  const textOf = (file: string, data: RpgData) =>
+    wolfTextLocations(file, decoded(data)).map((found) => [
+      found.context.split(' -> ').at(-1),
+      found.value,
+    ])
+
+  it('offers text pictures, strings and database text that events set', () => {
+    const data = map(
+      command(150, ['\\f[20]仲間'], 0, [4128]),
+      command(150, ['Picture/扉.png'], 1, [4096]),
+      command(150, ['<SQUARE>枠'], 2, [48]),
+      command(122, ['駅の治安が悪化した。'], 3, [1600005, 0]),
+      command(122, ['Picture/顔_'], 4, [1600005, 0]),
+      command(122, ['debug'], 5, [1600005, 0]),
+      command(250, ['何もしない', '一時DB', '', '項目文'], 6, [19, 0, 0]),
+      command(250, ['', 'アイテム', '', 'アイテム名'], 7, [2, 0, 0]),
+    )
+
+    expect(textOf('mps/Map001.json', data)).toEqual([
+      ['Text Picture', '\\f[20]仲間'],
+      ['Set String', '駅の治安が悪化した。'],
+      ['Set Database Text', '何もしない'],
+    ])
+  })
+
+  it('reads types the game added and the changeable database, but not system values', () => {
+    const type = (name: string, value: string | number) => ({
+      name,
+      fields: [],
+      data: [{ name: '', data: [{ name: '文字列', value }] }],
+    })
+
+    const data = {
+      types: [
+        type('近況文章', '時間が止まった。'),
+        type('近況文章', 'ON'),
+        type('戦闘の背景', 'BattleField/草原.png'),
+        type('基本ｼｽﾃﾑ用変数', 'この値は再セットされます'),
+        type('×主人公一時DB', '一時'),
+      ],
+    }
+
+    for (const file of ['db/DataBase.json', 'db/CDataBase.json']) {
+      expect(textOf(file, data).map(([, value]) => value)).toEqual(['時間が止まった。'])
+    }
+
+    expect(textOf('db/SysDatabase.json', data)).toEqual([])
+  })
+})
+
 describe('encodeWolfData', () => {
   it('writes untouched data back as it was read', () => {
     const original = map(command(101, ['@10\n冬子：\n　　はい。\n'], 0))
@@ -165,6 +221,7 @@ describe('wolfProtectedText', () => {
             command(300, ['冬子_会話'], 0),
             command(112, ['薬草'], 1),
             command(150, ['Picture/扉.png'], 2),
+            command(300, ['\\cself[5]'], 3),
           ),
         ),
       ],
@@ -172,6 +229,28 @@ describe('wolfProtectedText', () => {
 
     expect([...protection.codeNames].toSorted()).toEqual(['冬子_会話', '薬草'])
     expect([...protection.assetNames]).toEqual(['扉'])
+  })
+
+  it('protects a record a command names, but not the type and field beside it', () => {
+    const protection = wolfProtectedText([
+      [
+        'mps/Map001.json',
+        decoded(map(command(250, ['何もしない', 'アイテム', '薬草', 'アイテム名'], 0))),
+      ],
+    ])
+
+    expect([...protection.codeNames]).toEqual(['薬草'])
+  })
+
+  it('protects labels and events only when a command reads their name from a value', () => {
+    const labels = [command(212, ['セーブ'], 0), command(213, ['セーブ'], 1)]
+
+    const namesOf = (...list: ReadonlyArray<ReturnType<typeof command>>) => [
+      ...wolfProtectedText([['mps/Map001.json', decoded(map(...list))]]).codeNames,
+    ]
+
+    expect(namesOf(...labels, command(300, ['ロード'], 2))).toEqual([])
+    expect(namesOf(...labels, command(213, ['\\cself[5]'], 2))).toEqual(['セーブ'])
   })
 })
 
