@@ -144,6 +144,31 @@ describe('text outside messages', () => {
     ])
   })
 
+  it('offers text handed to a common event, but not the event’s name or a file', () => {
+    const data = map(
+      command(300, ['ミニウィンドウ表示', '誰が\\cself[9]を', '使用しますか？'], 0),
+      command(300, ['画像表示', '14-r1(差分4まで).png'], 1),
+      command(210, ['', '外すことができません'], 2),
+    )
+
+    expect(textOf('mps/Map001.json', data)).toEqual([
+      ['Event Text[1]', '誰が\\cself[9]を'],
+      ['Event Text[2]', '使用しますか？'],
+      ['Event Text[1]', '外すことができません'],
+    ])
+  })
+
+  it('splits a message handed to a common event', () => {
+    const data = map(
+      command(300, ['進入禁止', '@10\r\n遥香：\r\n　　こっちじゃない。\r\n　　北へ。'], 0),
+    )
+
+    expect(textOf('mps/Map001.json', data)).toEqual([
+      ['Speaker Name', '遥香'],
+      ['Show Text, said by 遥香', 'こっちじゃない。\n北へ。'],
+    ])
+  })
+
   it('reads types the game added and the changeable database, but not system values', () => {
     const type = (name: string, value: string | number) => ({
       name,
@@ -191,6 +216,23 @@ describe('encodeWolfData', () => {
     expect(getAt(written, '/events/0/pages/0/list/0/wenbu')).toBeUndefined()
   })
 
+  it('writes a message back into the common event call it came from', () => {
+    const original = map(
+      command(300, ['進入禁止', '@10\r\n遥香：\r\n　　こっちじゃない。\r\n　　北へ。'], 0),
+    )
+
+    const data = decoded(original)
+
+    expect(encodeWolfData(data)).toEqual(original)
+
+    setAt(data, '/events/0/pages/0/list/0/wenbu/speaker', 'Haruka')
+    setAt(data, '/events/0/pages/0/list/0/wenbu/body', 'Not this way. Go north.')
+
+    expect(
+      getAt(encodeWolfData(data, { width: 8, lines: 4 }), '/events/0/pages/0/list/0/stringArgs'),
+    ).toEqual(['進入禁止', '@10\r\nHaruka:\r\n　　Not this way. Go\r\n　　north.'])
+  })
+
   it('puts the game’s own line endings back into database text', () => {
     const data = decoded({
       types: [
@@ -229,6 +271,26 @@ describe('wolfProtectedText', () => {
 
     expect([...protection.codeNames].toSorted()).toEqual(['冬子_会話', '薬草'])
     expect([...protection.assetNames]).toEqual(['扉'])
+  })
+
+  it('protects a database name handed to an event, but not other text', () => {
+    const protection = wolfProtectedText([
+      [
+        'mps/Map001.json',
+        decoded(map(command(300, ['アイテム増減', '薬草', '使用しますか？'], 0))),
+      ],
+      [
+        'db/DataBase.json',
+        decoded({
+          types: [
+            { name: 'アイテム', data: [{ name: '薬草', data: [{ name: '説明', value: '' }] }] },
+          ],
+        }),
+      ],
+    ])
+
+    expect(protection.codeNames.has('薬草')).toBe(true)
+    expect(protection.codeNames.has('使用しますか？')).toBe(false)
   })
 
   it('protects a record a command names, but not the type and field beside it', () => {

@@ -125,8 +125,23 @@ export const makeWolfData = Effect.gen(function* () {
     )
   })
 
-  /** Unpacks the archives beside themselves and notes the folders that did not exist before. */
+  const removeUnpacked = Effect.fnUntraced(function* (game: WolfGame) {
+    for (const folder of yield* unpackedFolders(game)) {
+      yield* fs
+        .remove(path.join(game.folderPath, folder), { recursive: true, force: true })
+        .pipe(fail('The unpacked game files could not be removed. Close the game and try again.'))
+    }
+
+    yield* fs.remove(unpackedListOf(game), { force: true }).pipe(Effect.ignore)
+  })
+
+  /**
+   * Unpacks the archives beside themselves and notes the folders that did not exist before.
+   * UberWolf skips an archive whose folder exists, so what a stopped unpack left goes first.
+   */
   const unpack = Effect.fnUntraced(function* (game: WolfGame) {
+    yield* removeUnpacked(game)
+
     const archives = yield* archivesOf(game)
     const created: Array<string> = []
 
@@ -138,30 +153,17 @@ export const makeWolfData = Effect.gen(function* () {
       }
     }
 
-    const known = yield* unpackedFolders(game)
-    const all = [...new Set([...known, ...created])]
-
     yield* fs
       .makeDirectory(originalOf(game), { recursive: true })
       .pipe(failWrite(originalOf(game), 'The original game files could not be saved.'))
 
     yield* fs
-      .writeFileString(unpackedListOf(game), yield* Effect.orDie(encodeJson(all)))
+      .writeFileString(unpackedListOf(game), yield* Effect.orDie(encodeJson(created)))
       .pipe(failWrite(unpackedListOf(game), 'The original game files could not be saved.'))
 
     yield* tools.unpack(yield* programOf(game))
 
-    return all
-  })
-
-  const removeUnpacked = Effect.fnUntraced(function* (game: WolfGame) {
-    for (const folder of yield* unpackedFolders(game)) {
-      yield* fs
-        .remove(path.join(game.folderPath, folder), { recursive: true, force: true })
-        .pipe(fail('The unpacked game files could not be removed. Close the game and try again.'))
-    }
-
-    yield* fs.remove(unpackedListOf(game), { force: true }).pipe(Effect.ignore)
+    return created
   })
 
   const copyTextFolders = Effect.fnUntraced(function* (from: string, to: string) {
@@ -174,21 +176,8 @@ export const makeWolfData = Effect.gen(function* () {
     }
   })
 
-  /** Keeps the original text files and reads their text once, unpacking the archives if needed. */
-  const ensureOriginalText = Effect.fnUntraced(function* (game: WolfGame, keepUnpacked: boolean) {
-    if (yield* exists(originalDumpOf(game))) {
-      return false
-    }
-
-    const packed = (yield* archivesOf(game)).length > 0
-    const created = packed ? yield* unpack(game) : []
-
-    if (!(yield* exists(path.join(dataFolderOf(game), 'BasicData')))) {
-      return yield* new GameDataError({ message: "The game's data could not be found." })
-    }
-
-    yield* copyTextFolders(dataFolderOf(game), originalOf(game))
-
+  /** Has WolfTL read the original text into a `dump` folder that no other code looks at yet. */
+  const dumpOriginals = Effect.fnUntraced(function* (game: WolfGame) {
     const partial = path.join(originalOf(game), 'partial')
 
     yield* fs
@@ -196,6 +185,82 @@ export const makeWolfData = Effect.gen(function* () {
       .pipe(fail("The game's text could not be saved."))
 
     yield* tools.dump(originalOf(game), partial)
+
+    return partial
+  })
+
+  /**
+   * Earlier versions could keep a half unpacked game as the original. Wenbu never wrote to the maps
+   * it did not know about, so the game's own copies of those are still the originals.
+   */
+  const addMissingMaps = Effect.fnUntraced(function* (game: WolfGame) {
+    const from = path.join(dataFolderOf(game), 'MapData')
+    const to = path.join(originalOf(game), 'MapData')
+    const dumped = path.join(originalDumpOf(game), 'mps')
+    const known = new Set((yield* filesIn(dumped, '.json')).map((file) => path.parse(file).name))
+
+    const missing = (yield* filesIn(from, '.mps')).filter((map) => !known.has(path.parse(map).name))
+
+    if (missing.length === 0) {
+      return
+    }
+
+    yield* fs
+      .makeDirectory(to, { recursive: true })
+      .pipe(failWrite(to, 'The original game files could not be saved.'))
+
+    for (const map of missing) {
+      yield* fs
+        .copyFile(map, path.join(to, path.basename(map)))
+        .pipe(failWrite(to, 'The original game files could not be saved.'))
+    }
+
+    const partial = yield* dumpOriginals(game)
+
+    yield* fs
+      .copy(path.join(partial, 'dump', 'mps'), dumped, { overwrite: true })
+      .pipe(
+        Effect.andThen(fs.remove(partial, { recursive: true, force: true })),
+        Effect.uninterruptible,
+        failWrite(dumped, "The game's text could not be saved."),
+      )
+  })
+
+  /** Whether the kept originals have no maps while the archives can still be read again. */
+  const canReadAgain = Effect.fnUntraced(function* (game: WolfGame) {
+    return (
+      (yield* filesIn(path.join(originalDumpOf(game), 'mps'), '.json')).length === 0 &&
+      (yield* archivesOf(game)).length > 0 &&
+      (yield* asideArchivesOf(game)).length === 0
+    )
+  })
+
+  /** Keeps the original text files and reads their text once, unpacking the archives if needed. */
+  const ensureOriginalText = Effect.fnUntraced(function* (game: WolfGame, keepUnpacked: boolean) {
+    if (yield* exists(originalDumpOf(game))) {
+      if (!(yield* canReadAgain(game))) {
+        yield* addMissingMaps(game)
+
+        return false
+      }
+
+      yield* fs
+        .remove(originalDumpOf(game), { recursive: true, force: true })
+        .pipe(fail("The game's text could not be saved."))
+    }
+
+    const packed = (yield* archivesOf(game)).length > 0
+    const created = packed ? yield* unpack(game) : []
+
+    for (const folder of textFolders) {
+      if (!(yield* exists(path.join(dataFolderOf(game), folder)))) {
+        return yield* new GameDataError({ message: "The game's data could not be found." })
+      }
+    }
+
+    yield* copyTextFolders(dataFolderOf(game), originalOf(game))
+
+    const partial = yield* dumpOriginals(game)
 
     yield* fs
       .rename(path.join(partial, 'dump'), originalDumpOf(game))
@@ -335,6 +400,7 @@ export const makeWolfData = Effect.gen(function* () {
         if (archives.length > 0) {
           if (!(yield* ensureOriginalText(game, true))) {
             yield* unpack(game)
+            yield* addMissingMaps(game)
           }
 
           for (const archive of archives) {

@@ -21,6 +21,7 @@ const commandTags: Record<string, string> = {
   'Text Picture': 'text on screen',
   'Set String': 'text on screen',
   'Set Database Text': 'text on screen',
+  'Event Text': 'text on screen',
 }
 
 const systemTags: Record<string, string> = {

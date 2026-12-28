@@ -25,7 +25,12 @@ const setDatabase = 250
 
 const jumpToLabel = 213
 
+const callEvent = 210
+
 const callEventByName = 300
+
+/** Commands that hand texts to a common event, after the event's name. */
+const callCodes = new Set([callEvent, callEventByName])
 
 /** Where a message keeps its parts while Wenbu works on it; never written to the game. */
 const partsKey = 'wenbu'
@@ -54,8 +59,8 @@ const systemType = /^(?:×|基本(?:ｼｽﾃﾑ|システム))/
 /** The database players' text is in, and the one that changes as they play. */
 const databaseFiles = new Set(['db/DataBase.json', 'db/CDataBase.json'])
 
-/** Commands that compare a text or name an event by it, so the text must not change. */
-const lookupCodes = new Set([112, callEventByName])
+/** Compares a text, so the text must not change. */
+const compareString = 112
 
 const labelCodes = new Set([212, jumpToLabel])
 
@@ -73,11 +78,18 @@ const codeOf = (command: RpgData | undefined) =>
 
 const isPath = (text: string) => /[\\/]/.test(text) && /\.[A-Za-z0-9]{2,4}$/.test(text)
 
+const isAsset = (text: string) =>
+  /\.(?:png|jpe?g|bmp|gif|webp|mp4|avi|ogg|mp3|wav|mid|txt|csv|dat)$/i.test(text)
+
 const hasCjk = (text: string) => /[぀-ヿ㐀-鿿]/.test(text)
 
 /** Events also build file names out of strings, like `Picture/顔_` before a number. */
 const isShownText = (text: RpgData | undefined) =>
-  Predicate.isString(text) && hasCjk(text) && !isPath(text) && !/^[A-Za-z_]+\//.test(text)
+  Predicate.isString(text) &&
+  hasCjk(text) &&
+  !isPath(text) &&
+  !isAsset(text) &&
+  !/^[A-Za-z_]+\//.test(text)
 
 /** A picture command shows a file, a text or a window; bits 4 to 7 of its first number say which. */
 const isTextPicture = (command: RpgDataObject) => {
@@ -153,20 +165,37 @@ const typeName = (type: RpgData) =>
 const coverageOf = (type: RpgData) =>
   databaseTypes.find(([name]) => typeName(type).startsWith(name))?.[1]
 
+/** Which text of a command is a message: its own, or one it hands to an event with a face code. */
+const messageSlotOf = (command: RpgData) => {
+  const code = codeOf(command)
+
+  if (code === message) {
+    return 0
+  }
+
+  return code !== undefined && callCodes.has(code)
+    ? stringArgsOf(command).findIndex(
+        (text, slot) => slot > 0 && Predicate.isString(text) && /^@\d+\r?\n/.test(text),
+      )
+    : -1
+}
+
 /** Adds a message's parts beside its text, and evens out database line endings. */
 export const decodeWolfData = (data: RpgData): RpgData => {
   for (const lists of commandLists('', data)) {
     for (const [, command] of entriesOf(lists.list)) {
-      const text = stringArgsOf(command)[0]
+      const slot = messageSlotOf(command)
+      const text = stringArgsOf(command)[slot]
 
-      if (codeOf(command) !== message || !Predicate.isString(text) || !isDataObject(command)) {
+      if (!Predicate.isString(text) || !isDataObject(command)) {
         continue
       }
 
-      const parts = parseMessage(text)
+      const crlf = text.includes('\r\n')
+      const parts = parseMessage(crlf ? text.replaceAll('\r\n', '\n') : text)
 
       if (parts !== undefined) {
-        command[partsKey] = { ...parts, source: parts.body }
+        command[partsKey] = { ...parts, source: parts.body, slot, crlf }
       }
     }
   }
@@ -205,6 +234,8 @@ const partsOf = (command: RpgDataObject) => {
       tail: text('tail'),
     } satisfies WolfMessage,
     source: text('source'),
+    slot: Predicate.isNumber(parts['slot']) ? parts['slot'] : 0,
+    crlf: parts['crlf'] === true,
   }
 }
 
@@ -215,14 +246,16 @@ const composed = (command: RpgDataObject, window: MessageWindow | undefined) => 
     return undefined
   }
 
-  const { message: found, source } = parts
+  const { message: found, source, slot, crlf } = parts
 
   const lines =
     found.body === source || window === undefined
       ? undefined
       : wrapMessage(found.body, window, found.speaker !== '')
 
-  return composeMessage(found, lines)
+  const text = composeMessage(found, lines)
+
+  return { slot, text: crlf ? text.replaceAll('\n', '\r\n') : text }
 }
 
 /** Writes message parts back into their text, wrapping translated bodies to `window`. */
@@ -235,11 +268,11 @@ export const encodeWolfData = (data: RpgData, window?: MessageWindow): RpgData =
         continue
       }
 
-      const text = composed(command, window)
+      const written = composed(command, window)
       const args = stringArgsOf(command)
 
-      if (text !== undefined && args.length > 0) {
-        args[0] = text
+      if (written !== undefined && written.slot < args.length) {
+        args[written.slot] = written.text
       }
 
       delete command[partsKey]
@@ -323,6 +356,31 @@ const messageLocations = (
   ]
 }
 
+const callLocations = (
+  file: string,
+  command: RpgDataObject,
+  at: ReadonlyArray<string | number>,
+  context: string,
+  place: CoverageKey,
+) => {
+  const messageSlot = partsOf(command)?.slot
+
+  return stringArgsOf(command).flatMap((text, slot) => {
+    if (slot === messageSlot) {
+      return messageLocations(file, command, at, context, place)
+    }
+
+    return slot === 0 || !isShownText(text)
+      ? []
+      : [
+          location(file, [...at, 'stringArgs', slot], `${context} -> Event Text[${slot}]`, text, [
+            'systemTerms',
+            place,
+          ]),
+        ]
+  })
+}
+
 const eventLocations = (file: string, data: RpgData) =>
   commandLists(file, data).flatMap((lists) =>
     entriesOf(lists.list).flatMap(([index, command]) => {
@@ -348,6 +406,10 @@ const eventLocations = (file: string, data: RpgData) =>
             true,
           ),
         )
+      }
+
+      if (callCodes.has(codeOf(command) ?? 0)) {
+        return callLocations(file, command, at, context, lists.place)
       }
 
       const kind = shownTextOf(command)
@@ -410,6 +472,8 @@ export const wolfProtectedText = (
   const labels = new Set<string>()
   const eventNames = new Set<string>()
   const assetNames = new Set<string>()
+  const handedTexts = new Set<string>()
+  const databaseNames = new Set<string>()
   let jumpsByValue = false
   let callsByValue = false
 
@@ -418,6 +482,12 @@ export const wolfProtectedText = (
 
     if (eventName !== undefined && hasCjk(eventName)) {
       eventNames.add(eventName)
+    }
+
+    for (const { type, record, field } of isTypedDatabase(data) ? fieldsOf(data) : []) {
+      for (const name of [typeName(type), recordName(record), fieldName(field)]) {
+        databaseNames.add(name.trim())
+      }
     }
 
     for (const lists of commandLists(file, data)) {
@@ -456,8 +526,12 @@ export const wolfProtectedText = (
             labels.add(arg.trim())
           }
 
+          if (callCodes.has(code) && slot > 0) {
+            handedTexts.add(arg.trim())
+          }
+
           // A database command names its type, record and field; only a record's name is also a value.
-          if (lookupCodes.has(code) || (code === setDatabase && slot === 2)) {
+          if (code === compareString || (code === setDatabase && slot === 2)) {
             codeNames.add(arg.trim())
           }
         }
@@ -465,10 +539,14 @@ export const wolfProtectedText = (
     }
   }
 
+  // An event handed a database name probably looks it up; any other text it is handed is shown.
+  const lookedUp = [...handedTexts].filter((text) => databaseNames.has(text))
+
   // A label or event is only looked up by a value when a command reads its name from one.
   return {
     codeNames: new Set([
       ...codeNames,
+      ...lookedUp,
       ...(jumpsByValue ? labels : []),
       ...(callsByValue ? eventNames : []),
     ]),

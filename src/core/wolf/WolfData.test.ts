@@ -38,7 +38,10 @@ const mapDump = {
   ],
 }
 
-/** Stands in for UberWolf and WolfTL: the patched map file holds the JSON it was patched with. */
+/**
+ * Stands in for UberWolf, which skips an archive whose folder exists, and WolfTL, which reads the
+ * maps it finds. The patched map file holds the JSON it was patched with.
+ */
 const FakeTools = Layer.effect(
   WolfTools,
   Effect.gen(function* () {
@@ -56,12 +59,25 @@ const FakeTools = Layer.effect(
       unpack: Effect.fnUntraced(function* (program: string) {
         const data = path.join(path.dirname(program), 'Data')
 
+        if (yield* fs.exists(data).pipe(Effect.orDie)) {
+          return
+        }
+
         yield* write(path.join(data, 'BasicData', 'Game.dat'), 'GAME')
         yield* write(path.join(data, 'MapData', 'Map001.mps'), 'MAP')
         yield* write(path.join(data, 'Picture', 'face.png'), 'PNG')
       }),
-      dump: Effect.fnUntraced(function* (_dataFolder: string, output: string) {
-        yield* write(path.join(output, 'dump', 'mps', 'Map001.json'), yield* encode(mapDump))
+      dump: Effect.fnUntraced(function* (dataFolder: string, output: string) {
+        const maps = yield* fs
+          .readDirectory(path.join(dataFolder, 'MapData'))
+          .pipe(Effect.orElseSucceed(() => []))
+
+        for (const map of maps) {
+          const file = map.replace('.mps', '.json')
+
+          yield* write(path.join(output, 'dump', 'mps', file), yield* encode(mapDump))
+        }
+
         yield* write(path.join(output, 'dump', 'db', 'DataBase.json'), '{"types":[]}')
       }),
       patch: Effect.fnUntraced(function* (_dataFolder: string, output: string) {
@@ -170,6 +186,84 @@ layer(TestLayer)('WOLF RPG game data', (it) => {
       yield* gameData.discardOriginals(game)
 
       expect((yield* fs.readDirectory(game.folderPath)).toSorted()).toEqual([
+        'Data.wolf',
+        'Game.exe',
+      ])
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect('unpacks again after an unpack that was stopped halfway', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const gameData = yield* GameData
+      const game = yield* makeWolfGame
+      const original = path.join(game.folderPath, 'Data.wenbu-original')
+
+      yield* fs.makeDirectory(path.join(game.folderPath, 'Data', 'BasicData'), { recursive: true })
+      yield* fs.makeDirectory(original)
+      yield* fs.writeFileString(path.join(original, 'unpacked.json'), '["Data"]')
+
+      expect(yield* gameData.originalLocations(game)).toHaveLength(120)
+      expect(yield* fs.exists(path.join(original, 'MapData', 'Map001.mps'))).toBe(true)
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect('refuses a game folder without maps instead of reading half of it', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const gameData = yield* GameData
+      const game = yield* makeWolfGame
+
+      yield* fs.makeDirectory(path.join(game.folderPath, 'Data', 'BasicData'), { recursive: true })
+
+      const error = yield* Effect.flip(gameData.originalLocations(game))
+
+      expect(error.message).toBe("The game's data could not be found.")
+    }).pipe(Effect.scoped),
+  )
+
+  const forgetMaps = Effect.fnUntraced(function* (folderPath: string) {
+    const fs = yield* FileSystem.FileSystem
+    const path = yield* Path.Path
+    const original = path.join(folderPath, 'Data.wenbu-original')
+
+    yield* fs.remove(path.join(original, 'MapData'), { recursive: true })
+    yield* fs.remove(path.join(original, 'dump', 'mps'), { recursive: true })
+  })
+
+  it.effect('adds the maps an earlier version left out of a translated game', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const gameData = yield* GameData
+      const game = yield* makeWolfGame
+      const original = path.join(game.folderPath, 'Data.wenbu-original')
+
+      yield* gameData.saveOriginals(game)
+      yield* forgetMaps(game.folderPath)
+      yield* fs.writeFileString(path.join(game.folderPath, 'Data', 'BasicData', 'Game.dat'), 'EN')
+
+      expect(yield* gameData.originalLocations(game)).toHaveLength(120)
+      expect(yield* fs.readFileString(path.join(original, 'MapData', 'Map001.mps'))).toBe('MAP')
+      expect(yield* fs.readFileString(path.join(original, 'BasicData', 'Game.dat'))).toBe('GAME')
+    }).pipe(Effect.scoped),
+  )
+
+  it.effect('adds the maps an earlier version left out of a game not translated yet', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const gameData = yield* GameData
+      const game = yield* makeWolfGame
+
+      yield* gameData.originalLocations(game)
+      yield* forgetMaps(game.folderPath)
+
+      expect(yield* gameData.originalLocations(game)).toHaveLength(120)
+
+      expect((yield* fs.readDirectory(game.folderPath)).toSorted()).toEqual([
+        'Data.wenbu-original',
         'Data.wolf',
         'Game.exe',
       ])
