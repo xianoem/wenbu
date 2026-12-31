@@ -174,7 +174,7 @@ void Service::runPages(const Json& message) {
                 event["run"] = run;
                 events_.send(event);
             },
-            [&](int page, const std::vector<std::string>& texts) { return translate(run, page, texts); }, stopRun_);
+            [&](int page, const PageTexts& texts) { return translate(run, page, texts); }, stopRun_);
 
         reset = result.lostDevice;
 
@@ -207,7 +207,7 @@ void Service::runPages(const Json& message) {
     activeRun_.reset();
 }
 
-std::vector<std::string> Service::translate(const std::string& run, int page, const std::vector<std::string>& texts) {
+std::future<std::vector<std::string>> Service::translate(const std::string& run, int page, const PageTexts& texts) {
     std::future<std::vector<std::string>> answer;
     int id = 0;
 
@@ -222,9 +222,15 @@ std::vector<std::string> Service::translate(const std::string& run, int page, co
         answer = pending_[id].get_future();
     }
 
-    events_.send({{"event", "translate"}, {"run", run}, {"id", id}, {"page", page}, {"texts", texts}});
+    events_.send({{"event", "translate"},
+                  {"run", run},
+                  {"id", id},
+                  {"page", page},
+                  {"texts", texts.texts},
+                  {"panels", texts.panels},
+                  {"unsure", texts.unsure}});
 
-    return answer.get();
+    return answer;
 }
 
 void Service::answer(const Json& message) {

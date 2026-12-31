@@ -20,6 +20,8 @@
 
 namespace engine {
 
+struct PageTexts;
+
 class Service {
 public:
     Service(Events& events, EngineConfig config);
@@ -32,7 +34,7 @@ private:
     void editor(const Json& message);
     void startRun(const Json& message);
     void runPages(const Json& message);
-    std::vector<std::string> translate(const std::string& run, int page, const std::vector<std::string>& texts);
+    std::future<std::vector<std::string>> translate(const std::string& run, int page, const PageTexts& texts);
     void answer(const Json& message);
     void renewOps();
     void failPending(const std::string& reason);

@@ -181,6 +181,10 @@ export class MangaRun extends Schema.Class<MangaRun>('MangaRun')({
     done: Schema.Int,
     failed: Schema.Int,
     skipped: Schema.Int,
+    /** Pages in progress whose text is read. */
+    read: Schema.optional(Schema.Int),
+    /** Those of them whose original text is removed too. */
+    cleaned: Schema.optional(Schema.Int),
   }),
   activity: Schema.optional(Schema.String),
   recentPages: Schema.optional(Schema.Array(RecentPage)),

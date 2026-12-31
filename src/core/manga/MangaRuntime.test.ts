@@ -63,6 +63,7 @@ const kinds = [
   'PageStarted',
   'Stage',
   'Translate',
+  'PagesRead',
   'PageDone',
   'PageFailed',
   'Done',

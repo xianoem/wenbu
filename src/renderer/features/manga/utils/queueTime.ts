@@ -13,8 +13,19 @@ export const pagesToTranslate = (run: MangaRun) => run.pages.total - run.pages.s
 
 export const pagesFinished = (run: MangaRun) => run.pages.done + run.pages.failed
 
+/** The parts of a page's time that have passed once it is read, and once it is cleaned too. */
+const readPart = 0.4
+const cleanedPart = 0.9
+
+/** The finished pages, with what is done of the pages in progress. */
+export const workDone = (run: MangaRun) => {
+  const { read = 0, cleaned = 0 } = run.status === 'running' ? run.pages : {}
+
+  return pagesFinished(run) + (read - cleaned) * readPart + cleaned * cleanedPart
+}
+
 const pace = (run: MangaRun, at: string) => {
-  const finished = pagesFinished(run)
+  const finished = workDone(run)
 
   if (finished < pagesForPace) {
     return undefined
@@ -30,7 +41,7 @@ export const secondsPerPage = (runs: ReadonlyArray<MangaRun>, at: string) =>
   runs.map((run) => pace(run, at)).find((seconds) => seconds !== undefined)
 
 export const queueProgress = (run: MangaRun | undefined, queue: MangaQueue) => {
-  const current = run === undefined ? 0 : pagesToTranslate(run) - pagesFinished(run)
+  const current = run === undefined ? 0 : pagesToTranslate(run) - workDone(run)
 
   return {
     position: queue.finished + 1,

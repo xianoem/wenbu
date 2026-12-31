@@ -71,7 +71,17 @@ export type RunEvent = Data.TaggedEnum<{
   ModelsLoaded: { readonly device: string }
   PageStarted: { readonly page: number }
   Stage: { readonly page: number; readonly stage: PageStage }
-  Translate: { readonly id: number; readonly page: number; readonly texts: ReadonlyArray<string> }
+  Translate: {
+    readonly id: number
+    readonly page: number
+    readonly texts: ReadonlyArray<string>
+    /** The panel each text is in. */
+    readonly panels: ReadonlyArray<number>
+    /** The texts the reader was unsure of, by index. */
+    readonly unsure: ReadonlyArray<number>
+  }
+  /** No page of the run is left to read. Only the native engine reads ahead and says so. */
+  PagesRead: {}
   PageDone: { readonly page: number; readonly regions: number }
   PageFailed: { readonly page: number; readonly message: string }
   Done: { readonly cancelled: boolean; readonly seconds: number | undefined }
@@ -154,7 +164,10 @@ export const WorkerLine = Schema.Union([
     id: Schema.Int,
     page: Schema.Int,
     texts: Schema.Array(Schema.String),
+    panels: Schema.optional(Schema.Array(Schema.Int)),
+    unsure: Schema.optional(Schema.Array(Schema.Int)),
   }),
+  Schema.Struct({ event: Schema.Literal('pages-read'), ...RunScoped }),
   Schema.Struct({
     event: Schema.Literal('page-done'),
     ...RunScoped,
@@ -319,8 +332,9 @@ export class MangaRuntime extends Context.Service<
               'models-loaded': ({ device }) => Option.some(RunEvent.ModelsLoaded({ device })),
               'page-started': ({ page }) => Option.some(RunEvent.PageStarted({ page })),
               stage: ({ page, stage }) => Option.some(RunEvent.Stage({ page, stage })),
-              translate: ({ id, page, texts }) =>
-                Option.some(RunEvent.Translate({ id, page, texts })),
+              translate: ({ id, page, texts, panels = [], unsure = [] }) =>
+                Option.some(RunEvent.Translate({ id, page, texts, panels, unsure })),
+              'pages-read': () => Option.some(RunEvent.PagesRead()),
               'page-done': ({ page, regions }) => Option.some(RunEvent.PageDone({ page, regions })),
               'page-failed': ({ page, message }) =>
                 Option.some(RunEvent.PageFailed({ page, message })),

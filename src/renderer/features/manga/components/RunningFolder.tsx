@@ -5,7 +5,7 @@ import { Button } from '#ui/button'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '#ui/collapsible'
 import { Tooltip, TooltipContent, TooltipTrigger } from '#ui/tooltip'
 import { cancelMangaRunAtom } from '../manga'
-import { formatAbout, pagesFinished, pagesToTranslate } from '../utils/queueTime'
+import { formatAbout, pagesFinished, pagesToTranslate, workDone } from '../utils/queueTime'
 import { folderName } from '../utils/runText'
 import { MangaCover } from './MangaCover'
 import { currentStep, PageLines } from './PageLines'
@@ -41,9 +41,9 @@ export function RunningFolder({
   readonly perPage: number | undefined
 }) {
   const todo = pagesToTranslate(run)
-  const finished = pagesFinished(run)
-  const percent = todo === 0 ? 0 : Math.round((finished / todo) * 100)
-  const count = `${finished} of ${todo} pages`
+  const worked = workDone(run)
+  const percent = todo === 0 ? 0 : Math.round((worked / todo) * 100)
+  const count = `${pagesFinished(run)} of ${todo} pages`
   const pages = run.recentPages ?? []
 
   return (
@@ -57,7 +57,7 @@ export function RunningFolder({
           <span className="text-[12.5px] whitespace-nowrap text-muted-foreground tabular-nums">
             {perPage === undefined
               ? count
-              : `${count} · ${formatAbout(perPage * (todo - finished))} left`}
+              : `${count} · ${formatAbout(perPage * (todo - worked))} left`}
           </span>
         </div>
         <div

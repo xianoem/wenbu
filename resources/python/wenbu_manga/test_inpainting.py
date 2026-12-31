@@ -2,7 +2,7 @@ import asyncio
 
 import numpy as np
 
-from .inpainting import ALIGN, crops, inpaint_regions
+from .inpainting import ALIGN, crops, inpaint_regions, without_boxes
 
 
 def mask_with(*boxes, size=(1000, 800)):
@@ -25,6 +25,12 @@ def test_crops_that_would_overlap_are_merged():
     boxes = crops(mask_with((100, 100, 140, 140), (170, 100, 210, 140)))
 
     assert len(boxes) == 1
+
+
+def test_a_bubble_without_a_translation_is_not_cleaned():
+    mask = without_boxes(mask_with((100, 100, 200, 200), (180, 100, 300, 200)), [(100, 100, 200, 200)], [(180, 100, 300, 200)])
+
+    assert (mask == mask_with((180, 100, 300, 200))).all()
 
 
 def test_crops_stay_inside_the_page():

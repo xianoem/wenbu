@@ -34,6 +34,7 @@ import { PresetReferences } from '../llm/PresetReferences'
 import * as Database from '../platform/Database'
 import { DiskSpace } from '../platform/DiskSpace'
 import { Plugins } from '../plugins/Plugins'
+import { linesReply } from './__fixtures__/bookReply'
 import { MangaRpcLive, recentPages } from './Manga'
 import { MangaTranslation } from './MangaTranslation'
 import { MangaRuntime } from './MangaRuntime'
@@ -70,6 +71,8 @@ const setup = Effect.fn(function* (
     warmUntil?: string
     /** Makes the worker start but never get ready. */
     silentWorker?: boolean
+    /** Uses the engine that reads the whole folder before it needs a translation. */
+    readsAhead?: boolean
     /** Galleries the queue still holds from the last time Wenbu ran. */
     queued?: ReadonlyArray<string>
   } = {},
@@ -81,8 +84,7 @@ const setup = Effect.fn(function* (
   const requests = yield* Ref.make<ReadonlyArray<CompletionRequest>>([])
   const installed = options.installed ?? true
 
-  const reply: Reply =
-    options.reply ?? ((request) => request.prompt.replaceAll(/<\|(\d+)\|>/g, '<|$1|>EN '))
+  const reply: Reply = options.reply ?? ((request) => linesReply(request.prompt))
 
   yield* fs.makeDirectory(folder)
 
@@ -144,7 +146,7 @@ const setup = Effect.fn(function* (
     mangaEngine: Effect.succeed(
       installed
         ? Option.some({
-            engine: 'manga-image-translator' as const,
+            engine: options.readsAhead === true ? 'manga-engine' : 'manga-image-translator',
             folder: path.join(root, 'plugin'),
             nvidia: Option.none(),
           })
@@ -164,7 +166,11 @@ const setup = Effect.fn(function* (
     () => ({
       command: process.execPath,
       args: [fakeWorker],
-      env: { ...warmEnv, ...(options.silentWorker === true ? { FAKE_SILENT: '1' } : {}) },
+      env: {
+        ...warmEnv,
+        ...(options.silentWorker === true ? { FAKE_SILENT: '1' } : {}),
+        ...(options.readsAhead === true ? { FAKE_READS_AHEAD: '1' } : {}),
+      },
       warm: options.warmUntil !== undefined,
     }),
     { idle: '1 minute' },
@@ -439,9 +445,9 @@ describe('Manga', () => {
       const { client, folder, requests, settle, translate, withPreset, finishedRuns } =
         yield* setup({
           reply: (request) =>
-            broken && request.prompt.includes('text1')
+            broken && request.prompt.includes('PAGE 2') && !request.prompt.includes('PAGE 3')
               ? 'Sorry, I cannot.'
-              : request.prompt.replaceAll(/<\|(\d+)\|>/g, '<|$1|>EN '),
+              : linesReply(request.prompt),
         })
 
       yield* withPreset({ existingPages: 'overwrite', retryAttempts: 1 })
@@ -528,7 +534,7 @@ describe('Manga', () => {
   )
 
   test(
-    'translates every page with the preset, in numbered lines',
+    'translates every page with the preset, after the pages before it',
     Effect.gen(function* () {
       const { folder, requests, settle, withPreset, translate } = yield* setup()
 
@@ -540,14 +546,78 @@ describe('Manga', () => {
       expect(run).toMatchObject({ status: 'translated', pages: { total: 3, done: 3, failed: 0 } })
       expect(run.recentPages).toBeUndefined()
 
-      expect(sent.map((request) => request.prompt).toSorted()).toEqual([
-        '<|1|>text0',
-        '<|1|>text1',
-        '<|1|>text2',
+      expect(sent.map((request) => request.prompt)).toEqual([
+        'SCRIPT\nPAGE 1\n1 text0\n\nTASK\nTranslate lines 1.',
+        'SCRIPT\nPAGE 1\n1 text0\nPAGE 2\n2 text1\n\nTASK\nTranslate lines 2.',
+        'SCRIPT\nPAGE 1\n1 text0\nPAGE 2\n2 text1\nPAGE 3\n3 text2\n\nTASK\nTranslate lines 3.',
       ])
 
-      expect(sent[0]?.system).toContain('into English')
+      expect(sent[0]?.system).toContain('native-level English')
       expect(run.usage).toEqual({ inputTokens: 30, outputTokens: 15, costUsd: 0.03 })
+    }),
+  )
+
+  test(
+    'reads the whole book before it asks for the translation',
+    Effect.gen(function* () {
+      const { folder, requests, settle, withPreset, translate } = yield* setup({ readsAhead: true })
+
+      yield* withPreset()
+
+      const run = yield* settle(yield* translate(folder))
+      const sent = yield* Ref.get(requests)
+
+      expect(run).toMatchObject({ status: 'translated', pages: { total: 3, done: 3, failed: 0 } })
+      expect(sent).toHaveLength(1)
+      expect(sent[0]?.prompt).toContain('PAGE 1\n1 text0\nPAGE 2\n2 text1 (?)\nPAGE 3\n3 text2')
+      expect(sent[0]?.prompt).toContain('First write the cast')
+      expect(run.usage).toEqual({ inputTokens: 10, outputTokens: 5, costUsd: 0.01 })
+    }),
+  )
+
+  test(
+    'translates the chapters of a folder as books of their own',
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const { root, requests, settle, withPreset, translate } = yield* setup({ readsAhead: true })
+      const series = path.join(root, 'series')
+
+      for (const chapter of ['Chapter 1', 'Chapter 2']) {
+        yield* fs.makeDirectory(path.join(series, chapter), { recursive: true })
+        yield* fs.writeFileString(path.join(series, chapter, '1.jpg'), '')
+        yield* fs.writeFileString(path.join(series, chapter, '2.jpg'), '')
+      }
+
+      yield* withPreset()
+
+      const run = yield* settle(yield* translate(series))
+
+      expect(run).toMatchObject({ status: 'translated', pages: { done: 4 } })
+      expect(yield* Ref.get(requests)).toHaveLength(2)
+    }),
+  )
+
+  test(
+    'counts the pages that are read and cleaned while the book is translated',
+    Effect.gen(function* () {
+      const { client, folder, settle, withPreset, translate } = yield* setup({ readsAhead: true })
+
+      yield* withPreset()
+
+      const progress = yield* client.watchMangaRuns().pipe(
+        Stream.map((runs) => runs[0]?.pages),
+        Stream.filter((pages) => pages?.cleaned !== undefined),
+        Stream.runHead,
+        Effect.forkChild,
+      )
+
+      yield* settle(yield* translate(folder))
+
+      const pages = Option.getOrThrow(yield* Fiber.join(progress))
+
+      expect(pages?.cleaned).toBeGreaterThan(0)
+      expect(pages?.read).toBeGreaterThanOrEqual(pages?.cleaned ?? 0)
     }),
   )
 
@@ -675,6 +745,22 @@ describe('recentPages', () => {
       { name: '4.jpg', status: 'done', regions: 3, seconds: 5 },
       { name: '5.jpg', status: 'running', stage: 'lettering' },
       { name: '6.jpg', status: 'pending' },
+    ])
+  })
+
+  it('shows one of the pages that wait for the translation, after those in progress', () => {
+    const waiting = { status: 'running' as const, startedAt: 0, stage: 'translating' as const }
+
+    const tracked = new Map([
+      [0, { ...waiting, waitingSince: 5 }],
+      [1, { ...waiting, waitingSince: 6 }],
+      [2, { status: 'running' as const, startedAt: 0, stage: 'reading' as const }],
+    ])
+
+    expect(recentPages(pages, tracked, [])).toEqual([
+      { name: '3.jpg', status: 'running', stage: 'reading' },
+      { name: '1.jpg', status: 'running', stage: 'translating' },
+      { name: '4.jpg', status: 'pending' },
     ])
   })
 

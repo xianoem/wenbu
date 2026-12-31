@@ -41,18 +41,26 @@ struct PreparedPage {
     std::shared_future<PanelFeatures> features;
 };
 
+// A page's blocks, with what its text mask is made from.
+struct FoundText {
+    std::vector<FoundBlock> blocks;
+    Grey rawMask;
+    std::vector<std::array<cv::Point, 4>> lines;
+};
+
 class Scanner {
 public:
     Scanner(Runtime& runtime, const std::filesystem::path& models);
 
-    // The blocks and refined mask of a page already in memory, as a folder run needs them. An empty
-    // `screenAi` folder leaves the reader's readings as they are.
+    // The blocks and refined mask of a page already in memory. An empty `screenAi` folder leaves the reader's
+    // readings as they are.
     Found find(const Rgb& page, const std::string& target, const std::filesystem::path& screenAi);
 
     // Starts the work on `page` that needs no model; the page must outlive the result.
     static PreparedPage prepare(const Rgb& page);
 
-    Found find(const PreparedPage& prepared, const std::string& target, const std::filesystem::path& screenAi);
+    // A run reads a page long before it cleans it, and only cleaning needs the mask.
+    FoundText findText(const PreparedPage& prepared, const std::string& target, const std::filesystem::path& screenAi);
 
     // The editor's scan op: writes the mask to `maskFile` and returns the blocks.
     Json scan(const std::filesystem::path& source, const std::filesystem::path& maskFile, const std::string& target,

@@ -35,6 +35,7 @@
 #include "Quad.hpp"
 #include "Reader.hpp"
 #include "ReaderInput.hpp"
+#include "Runner.hpp"
 #include "TextFilter.hpp"
 #include "Tokenizer.hpp"
 #include "TextMerge.hpp"
@@ -287,6 +288,56 @@ void merge(const std::filesystem::path& fixtures) {
     check(found == known, "finds the same blocks from the raw detection lines");
 }
 
+void pagePatches() {
+    engine::Rgb original{4, 2, std::vector<uint8_t>(24, 10)};
+    engine::Rgb cleaned = original;
+
+    cleaned.data[3] = 200;
+    cleaned.data[11] = 7;
+    cleaned.data[23] = 90;
+
+    const engine::PagePatch patch(original, cleaned);
+
+    patch.apply(original);
+    check(original.data == cleaned.data, "puts a page's cleaned pixels back from its patch");
+    check(patch.bytes() == 9, "keeps only the pixels cleaning changed");
+}
+
+void sparseMasks() {
+    engine::Grey mask{4, 2, {0, 0, 9, 8, 7, 0, 0, 1}};
+    const engine::SparseGrey sparse(mask);
+    const engine::Grey back = sparse.grey();
+
+    check(back.data == mask.data && back.width == 4 && back.height == 2, "gives a stored mask back");
+    check(sparse.bytes() == 4, "stores only a mask's text");
+}
+
+void workOrder() {
+    using engine::Step;
+
+    engine::WorkLeft work{.unread = 2, .uncleaned = 1, .translated = 0, .waiting = 0, .busy = 0};
+
+    check(engine::nextStep(work) == Step::Read, "reads every page before it cleans the first");
+    work.translated = 1;
+    check(engine::nextStep(work) == Step::Letter, "letters a page as soon as it is cleaned and translated");
+    work = {.unread = 0, .uncleaned = 3, .translated = 0, .waiting = 2, .busy = 1};
+    check(engine::nextStep(work) == Step::Clean, "cleans pages while the book is translated");
+    work.unread = 9;
+    work.translatedFirst = 1;
+    check(engine::nextStep(work) == Step::Clean, "finishes a translated chapter before it reads the next ones");
+    work.cleaning = engine::cleaningAtOnce;
+    check(engine::nextStep(work) == Step::Read, "reads on while enough pages are cleaned");
+    work.unread = 0;
+    check(engine::nextStep(work) == Step::Wait, "cleans only a few pages at once");
+    work = {.unread = 0, .uncleaned = 0, .translated = 2, .waiting = 0, .busy = 3, .lettering = engine::letteringAtOnce};
+    check(engine::nextStep(work) == Step::Wait, "letters only a few pages at once");
+    work = {.unread = 0, .uncleaned = 0, .translated = 0, .waiting = 1, .busy = 0};
+    check(engine::nextStep(work) == Step::Wait, "waits for the last translations");
+    work = {.unread = 5, .uncleaned = 4, .translated = 0, .waiting = 0, .busy = 0, .lost = true};
+    check(engine::nextStep(work) == Step::Finish, "starts nothing new once the graphics card is lost");
+    check(engine::nextStep({}) == Step::Finish, "finishes when nothing is left");
+}
+
 void detectorInput() {
     const auto drawn = [](int width, int height) {
         engine::Rgb page{width, height, std::vector<uint8_t>(static_cast<size_t>(width) * height * 3, 250)};
@@ -338,6 +389,19 @@ void detectorInput() {
 
     check(holds(engine::Detector::prepare(usual), filteredFirst(usual, 1463)), "filters a usual page before it is scaled");
     check(holds(engine::Detector::prepare(strip), filteredFirst(strip, 287)), "filters a long strip before it is scaled");
+}
+
+void unreadBubbles() {
+    const engine::Rgb original{6, 1, std::vector<uint8_t>(18, 10)};
+    engine::Rgb page{6, 1, std::vector<uint8_t>(18, 200)};
+    const std::vector<std::array<double, 4>> reaches = {{-3, 0, 3.5, 9}, {2, 0, 5, 1}};
+
+    engine::keepUntranslated(page, original, reaches, {"", "Hello"});
+    check(page.data == std::vector<uint8_t>{10, 10, 10, 10, 10, 10, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200},
+          "puts back a bubble without a translation, up to the next bubble");
+
+    engine::keepUntranslated(page, original, reaches, {"", ""});
+    check(std::count(page.data.begin(), page.data.end(), 10) == 15, "puts back neighbours that both have none");
 }
 
 void readingOrder(const std::filesystem::path& fixtures) {
@@ -1162,6 +1226,10 @@ int main(int argc, char** argv) {
     guarded("panels", [&] { panels(fixtures); });
     guarded("merge", [&] { merge(fixtures); });
     guarded("reading order", [&] { readingOrder(fixtures); });
+    guarded("page patches", [] { pagePatches(); });
+    guarded("page patches", [] { unreadBubbles(); });
+    guarded("sparse masks", [] { sparseMasks(); });
+    guarded("work order", [] { workOrder(); });
     guarded("detector input", [] { detectorInput(); });
     guarded("refinement", [&] { refinement(fixtures); });
     guarded("resizing", [&] { resizing(fixtures); });

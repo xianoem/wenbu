@@ -1,6 +1,6 @@
 import { describe, expect, it } from '@effect/vitest'
 import { MangaRun } from '#contract/Manga'
-import { formatAbout, queueProgress, secondsPerPage } from './queueTime'
+import { formatAbout, queueProgress, secondsPerPage, workDone } from './queueTime'
 
 const run = (change: Partial<MangaRun>) =>
   MangaRun.make({
@@ -46,6 +46,17 @@ describe('queueTime', () => {
 
     expect(queueProgress(running, queue)).toEqual({ position: 3, folders: 4, pagesLeft: 60 })
     expect(queueProgress(undefined, queue)).toEqual({ position: 3, folders: 3, pagesLeft: 20 })
+  })
+
+  it('counts what is done of the pages in progress', () => {
+    const pages = { total: 60, done: 0, failed: 0, skipped: 10, read: 20, cleaned: 4 }
+    const reading = run({ status: 'running', pages })
+
+    expect(workDone(reading)).toBe(10)
+    expect(secondsPerPage([reading], at)).toBe(3)
+    expect(queueProgress(reading, { folders: [], held: false, finished: 0 }).pagesLeft).toBe(40)
+    expect(workDone(run({ status: 'running', pages: { ...pages, cleaned: undefined } }))).toBe(8)
+    expect(workDone(run({ status: 'cancelled', pages }))).toBe(0)
   })
 
   it('rounds times up so they never promise too much', () => {

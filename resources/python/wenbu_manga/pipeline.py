@@ -20,7 +20,7 @@ from . import patches, workers
 from .config import WenbuConfig, build_config
 from .editor import blend_patch, clean_plan, parse_blocks, settle_paper, text_area
 from .errors import describe
-from .inpainting import inpaint_regions
+from .inpainting import inpaint_regions, without_boxes
 from .jobs import PageJob
 from .options import RunOptions
 from .pictures import alpha_needs_inpainting, line_colours, merged, picture_mask
@@ -32,6 +32,10 @@ Report = Callable[[dict[str, Any]], None]
 GC_EVERY = 5
 
 FINISHING = 2
+
+
+def boxes_of(regions: list[TextBlock]) -> list[tuple[int, int, int, int]]:
+    return [tuple(int(edge) for edge in region.xyxy) for region in regions]
 
 
 @dataclass
@@ -191,6 +195,10 @@ class Pipeline(MangaTranslatorLocal):
         ctx = page.ctx
         config = self.config
 
+        if not any(translations):
+            await self.keep_original(page)
+            return
+
         for region, translation in zip(ctx.text_regions, translations):
             region.translation = translation
             region.target_lang = config.translator.target_lang
@@ -199,6 +207,12 @@ class Pipeline(MangaTranslatorLocal):
 
         if ctx.mask is None:
             ctx.mask = await self.refine_mask(ctx)
+
+        unread = [region for region in ctx.text_regions if not region.translation]
+
+        if unread:
+            ctx.text_regions = [region for region in ctx.text_regions if region.translation]
+            ctx.mask = without_boxes(ctx.mask, boxes_of(unread), boxes_of(ctx.text_regions))
 
         report({"event": "stage", "page": page.index, "stage": "cleaning"})
         ctx.img_inpainted = await self.on_gpu(self._run_inpainting, ctx)

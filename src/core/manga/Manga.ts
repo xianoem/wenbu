@@ -13,6 +13,7 @@ import {
   Path,
   Result,
   Schema,
+  Semaphore,
   Stream,
   SubscriptionRef,
 } from 'effect'
@@ -35,21 +36,22 @@ import { NotEnoughSpace, type SpaceShortfall } from '#contract/Storage'
 import { OpenGallery } from '#contract/Background'
 import { NoticeOpen, NoticeReveal } from '#contract/CoreMessages'
 import { Background, type Notice } from '../background/Background'
-import { type Completion, LlmClient } from '../llm/LlmClient'
+import { LlmClient } from '../llm/LlmClient'
 import { PresetReferences } from '../llm/PresetReferences'
 import { DiskSpace, nextFileBytes } from '../platform/DiskSpace'
 import * as SettingsStore from '../platform/SettingsStore'
 import { Plugins } from '../plugins/Plugins'
+import { gatherBooks } from './BookPages'
+import {
+  type BookOptions,
+  type PageText,
+  type RequestLimits,
+  requestLimits,
+  translateBook,
+  translateLonePage,
+} from './BookTranslator'
 import { warmOnEngineChange } from './EngineWarmup'
 import { MangaTranslation } from './MangaTranslation'
-import {
-  cleanSource,
-  isTranslatable,
-  linesPrompt,
-  parseLines,
-  sampleExchange,
-  systemPrompt,
-} from './MangaPrompt'
 import { firstPage, isValidFolderName, listPages, type MangaPage } from './MangaPages'
 import { added, emptyQueue, finishedOne, held, moved, removed, reopened, taken } from './MangaQueue'
 import { type MangaWorker, MangaRuntime, RunEvent, type RunHandle } from './MangaRuntime'
@@ -67,7 +69,8 @@ const historyLimit = 200
 
 const problemLimit = 50
 
-const splitDepth = 3
+/** The timeout setting is for a request of about this many lines. */
+const linesPerTimeout = 20
 
 const stageLabels: Record<PageStage, string> = {
   detecting: 'finding text',
@@ -146,8 +149,12 @@ export const readableError = (message: string) => message.replace(/^\w+\.\w+: /,
 
 interface TrackedPage {
   readonly status: 'running' | 'done' | 'failed'
+  /** Later than its real start by the time it waited. */
   readonly startedAt: number
   readonly stage?: PageStage
+  /** Set while the page is read and waits to be cleaned, or for its translation. */
+  readonly waitingSince?: number
+  readonly cleaned?: boolean
   readonly regions?: number
   readonly seconds?: number
   readonly message?: string
@@ -174,14 +181,18 @@ export const recentPages = (
     }
   })
 
-  const running = [...tracked]
+  const inProgress = [...tracked]
     .filter(([, page]) => page.status === 'running')
     .toSorted(([left], [right]) => left - right)
-    .map(([page, { stage }]): RecentPage => ({
-      name: nameOf(page),
-      status: 'running',
-      ...(stage === undefined ? {} : { stage }),
-    }))
+
+  const working = inProgress.filter(([, page]) => page.waitingSince === undefined)
+  const waiting = inProgress.filter(([, page]) => page.waitingSince !== undefined)
+
+  const running = [...working, ...waiting.slice(0, 1)].map(([page, { stage }]): RecentPage => ({
+    name: nameOf(page),
+    status: 'running',
+    ...(stage === undefined ? {} : { stage }),
+  }))
 
   const next = pages.findIndex((_, page) => !tracked.has(page))
 
@@ -190,6 +201,13 @@ export const recentPages = (
     ...running,
     ...(next === -1 ? [] : [{ name: nameOf(next), status: 'pending' as const }]),
   ]
+}
+
+interface Ready {
+  readonly settings: MangaSettings
+  readonly presetName: string
+  readonly limits: RequestLimits
+  readonly plugin: MangaWorker
 }
 
 type Outcome =
@@ -347,88 +365,50 @@ export const MangaRpcLive = MangaRpc.toLayer(
       }
     })
 
-    const translateLines = (
-      settings: MangaSettings,
-      lines: ReadonlyArray<string>,
+    const bookOptions = Effect.fnUntraced(function* (
+      { settings, limits }: Ready,
       usage: Usage,
-      depth: number,
-    ): Effect.Effect<ReadonlyArray<string>, MangaError> =>
-      Effect.gen(function* () {
-        const language = languageName(settings.targetLanguage)
-        let lastError = 'The reply did not have every numbered line.'
+      answer: BookOptions['answer'],
+    ) {
+      const turns = yield* Semaphore.make(settings.parallelRequests)
 
-        for (let attempt = 0; attempt < settings.retryAttempts; attempt++) {
-          const completion: Option.Option<Completion> = yield* llm
-            .complete({
-              presetId: settings.presetId,
-              feature: 'manga',
-              system: systemPrompt(language),
-              history: sampleExchange(language),
-              prompt: linesPrompt(lines),
-              timeout: `${settings.timeoutSeconds} seconds`,
-            })
-            .pipe(
-              Effect.map(Option.some),
-              Effect.catch((error) => {
-                lastError = readableError(error.message)
+      const ask: BookOptions['ask'] = Effect.fnUntraced(function* ({ system, prompt, lines }) {
+        const timeouts = Math.max(1, lines / linesPerTimeout)
 
-                return Effect.succeedNone
-              }),
-            )
+        const completion = yield* llm
+          .complete({
+            presetId: settings.presetId,
+            feature: 'manga',
+            system,
+            prompt,
+            timeout: `${Math.ceil(settings.timeoutSeconds * timeouts)} seconds`,
+          })
+          .pipe(
+            turns.withPermits(1),
+            Effect.mapError(
+              (error) =>
+                new MangaError({ reason: 'failed', message: readableError(error.message) }),
+            ),
+          )
 
-          if (Option.isNone(completion)) {
-            continue
-          }
+        usage.inputTokens += completion.usage.inputTokens
+        usage.outputTokens += completion.usage.outputTokens
 
-          usage.inputTokens += completion.value.usage.inputTokens
-          usage.outputTokens += completion.value.usage.outputTokens
-
-          if (completion.value.costUsd !== undefined) {
-            usage.costUsd = (usage.costUsd ?? 0) + completion.value.costUsd
-          }
-
-          const parsed = parseLines(completion.value.text, lines.length)
-
-          if (Option.isSome(parsed)) {
-            return parsed.value
-          }
-
-          lastError = 'The reply did not have every numbered line.'
+        if (completion.costUsd !== undefined) {
+          usage.costUsd = (usage.costUsd ?? 0) + completion.costUsd
         }
 
-        if (lines.length > 1 && depth < splitDepth) {
-          const middle = Math.ceil(lines.length / 2)
-          const left = yield* translateLines(settings, lines.slice(0, middle), usage, depth + 1)
-          const right = yield* translateLines(settings, lines.slice(middle), usage, depth + 1)
-
-          return [...left, ...right]
-        }
-
-        return yield* new MangaError({ reason: 'failed', message: lastError })
+        return completion.text
       })
 
-    const translatePage = Effect.fnUntraced(function* (
-      settings: MangaSettings,
-      texts: ReadonlyArray<string>,
-      usage: Usage,
-    ) {
-      const cleaned = texts.map(cleanSource)
-      const wanted = cleaned.flatMap((text, index) => (isTranslatable(text) ? [index] : []))
-
-      if (wanted.length === 0) {
-        return texts
-      }
-
-      const translated = yield* translateLines(
-        settings,
-        wanted.map((index) => cleaned[index] ?? ''),
-        usage,
-        0,
-      )
-
-      const byIndex = new Map(wanted.map((index, at) => [index, translated[at] ?? '']))
-
-      return texts.map((text, index) => byIndex.get(index) ?? text)
+      return {
+        language: languageName(settings.targetLanguage),
+        attempts: settings.retryAttempts,
+        parallel: settings.parallelRequests,
+        limits,
+        ask,
+        answer,
+      } satisfies BookOptions
     })
 
     const runOptions = (settings: MangaSettings, folder: string) =>
@@ -438,10 +418,16 @@ export const MangaRpcLive = MangaRpc.toLayer(
 
     const execute = Effect.fnUntraced(function* (
       runId: string,
-      settings: MangaSettings,
-      plugin: MangaWorker,
+      ready: Ready,
       pages: ReadonlyArray<MangaPage>,
     ) {
+      const { settings, plugin } = ready
+      const readsAhead = plugin.engine === 'manga-engine'
+      const { dirname } = Context.get(files, Path.Path)
+      const bookOf = pages.map((page) => dirname(page.source))
+      const books = gatherBooks(bookOf)
+      const texts = new Map<number, PageText>()
+      const requestIds = new Map<number, number>()
       const usage: Usage = { inputTokens: 0, outputTokens: 0, costUsd: undefined }
       const problems: Array<{ page: string; message: string }> = []
       const nameOf = (page: number) => pages[page]?.name ?? `page ${page + 1}`
@@ -462,22 +448,48 @@ export const MangaRpcLive = MangaRpc.toLayer(
         }),
       )
 
+      const pagesRead = () =>
+        [...texts.keys()].filter((page) => tracked.get(page)?.status === 'running').length
+
+      const pagesCleaned = () =>
+        [...tracked.values()].filter((page) => page.status === 'running' && page.cleaned).length
+
       const progress = (activity?: string) =>
         update(runId, (run) => {
           const { activity: _previous, ...rest } = run
+          const { read: _read, cleaned: _cleaned, ...counts } = run.pages
+          const read = readsAhead ? pagesRead() : 0
+          const cleaned = readsAhead ? pagesCleaned() : 0
 
           return MangaRun.make({
             ...rest,
-            pages: { ...run.pages, done, failed },
+            pages: {
+              ...counts,
+              done,
+              failed,
+              ...(read === 0 ? {} : { read }),
+              ...(cleaned === 0 ? {} : { cleaned }),
+            },
             problems: [...problems],
             recentPages: recentPages(pages, tracked, finishedOrder),
             ...(activity === undefined ? {} : { activity }),
           })
         })
 
-      const track = (page: number, change: (current: TrackedPage) => TrackedPage) =>
+      const enter = (page: number, stage: PageStage) =>
         Effect.map(Clock.currentTimeMillis, (millis) => {
-          tracked.set(page, change(tracked.get(page) ?? { status: 'running', startedAt: millis }))
+          const { waitingSince = millis, ...current } = tracked.get(page) ?? {
+            status: 'running' as const,
+            startedAt: millis,
+          }
+
+          tracked.set(page, {
+            ...current,
+            startedAt: current.startedAt + millis - waitingSince,
+            stage,
+            ...(current.stage === 'cleaning' ? { cleaned: true } : {}),
+            ...(readsAhead && stage === 'translating' ? { waitingSince: millis } : {}),
+          })
         })
 
       const finishPage = (page: number, patch: Partial<TrackedPage>) =>
@@ -503,6 +515,43 @@ export const MangaRpcLive = MangaRpc.toLayer(
 
       yield* SubscriptionRef.set(handle, Option.some(run))
 
+      const options = yield* bookOptions(ready, usage, (page, result) => {
+        const id = requestIds.get(page)
+
+        if (id === undefined) {
+          return Effect.void
+        }
+
+        const reply = Result.match(result, {
+          onSuccess: (translations) => ({ translations }),
+          onFailure: (error) => ({ error: error.message }),
+        })
+
+        return Effect.andThen(run.answer(id, reply), publishUsage)
+      })
+
+      const translateGathered = (book: ReadonlyArray<PageText>) =>
+        book.length === 0
+          ? Effect.void
+          : Effect.asVoid(Effect.forkScoped(translateBook(book, options)))
+
+      const translateNow = (page: PageText) => {
+        const earlier = [...texts.values()]
+          .filter((other) => other.page < page.page && bookOf[other.page] === bookOf[page.page])
+          .toSorted((left, right) => left.page - right.page)
+
+        return Effect.asVoid(Effect.forkScoped(translateLonePage(page, earlier, options)))
+      }
+
+      const ensureSpace = (page: number) =>
+        disk.ensure(pages[page]?.output ?? plugin.folder, nextFileBytes).pipe(
+          Effect.catchTag('NotEnoughSpace', (error) => {
+            space = error.shortfall
+
+            return run.cancel
+          }),
+        )
+
       const outcome: { value: Outcome } = { value: { error: 'The run stopped.' } }
 
       yield* run.events.pipe(
@@ -511,40 +560,36 @@ export const MangaRpcLive = MangaRpc.toLayer(
             LoadingModels: () => progress('Loading the models'),
             ModelsLoaded: () => progress('Starting'),
             PageStarted: ({ page }) =>
-              disk.ensure(pages[page]?.output ?? plugin.folder, nextFileBytes).pipe(
-                Effect.catchTag('NotEnoughSpace', (error) => {
-                  space = error.shortfall
-
-                  return run.cancel
-                }),
-                Effect.andThen(track(page, (current) => ({ ...current, stage: 'detecting' }))),
+              ensureSpace(page).pipe(
+                Effect.andThen(enter(page, 'detecting')),
                 Effect.andThen(
                   progress(`Page ${page + 1} of ${pages.length}: ${stageLabels.detecting}`),
                 ),
               ),
             Stage: ({ page, stage }) =>
-              track(page, (current) => ({ ...current, stage })).pipe(
+              // The page is written long after it started when its book is read first.
+              (readsAhead && stage === 'lettering' ? ensureSpace(page) : Effect.void).pipe(
+                Effect.andThen(enter(page, stage)),
                 Effect.andThen(
                   progress(`Page ${page + 1} of ${pages.length}: ${stageLabels[stage]}`),
                 ),
               ),
-            Translate: ({ id, texts }) =>
-              translatePage(settings, texts, usage).pipe(
-                Effect.matchEffect({
-                  onSuccess: (translations) => run.answer(id, { translations }),
-                  onFailure: (error) => run.answer(id, { error: error.message }),
-                }),
-                Effect.andThen(publishUsage),
-                Effect.forkScoped,
-                Effect.asVoid,
-              ),
+            Translate: ({ id, ...page }) =>
+              Effect.suspend(() => {
+                requestIds.set(page.page, id)
+                texts.set(page.page, page)
+
+                return readsAhead ? translateGathered(books.read(page)) : translateNow(page)
+              }),
+            PagesRead: () => Effect.forEach(books.rest(), translateGathered, { discard: true }),
             PageDone: ({ page, regions }) =>
               Effect.suspend(() => {
                 done += 1
 
-                return Effect.andThen(
-                  Effect.logDebug('Manga page done').pipe(Effect.annotateLogs({ page, regions })),
-                  finishPage(page, { status: 'done', regions }),
+                return Effect.logDebug('Manga page done').pipe(
+                  Effect.annotateLogs({ page, regions }),
+                  Effect.andThen(finishPage(page, { status: 'done', regions })),
+                  Effect.andThen(translateGathered(books.settle(page))),
                 )
               }),
             PageFailed: ({ page, message }) =>
@@ -557,7 +602,7 @@ export const MangaRpcLive = MangaRpc.toLayer(
                     Effect.annotateLogs({ page, error: message }),
                   ),
                   finishPage(page, { status: 'failed', message }),
-                )
+                ).pipe(Effect.andThen(translateGathered(books.settle(page))))
               }),
             Done: ({ cancelled, seconds }) =>
               Effect.sync(() => (outcome.value = { cancelled, seconds })),
@@ -694,11 +739,10 @@ export const MangaRpcLive = MangaRpc.toLayer(
       return {
         settings,
         presetName: `${preset.presetName} · ${preset.modelName}`,
+        limits: requestLimits(preset),
         plugin: yield* enabledEngine,
       }
     })
-
-    type Ready = Effect.Success<typeof readyToRun>
 
     const wantedPages = (
       { retryPages }: Pick<QueuedFolder, 'retryPages'>,
@@ -772,7 +816,7 @@ export const MangaRpcLive = MangaRpc.toLayer(
 
     const translateFolder = Effect.fn('Manga.translateFolder')(function* (queued: QueuedFolder) {
       const ready = yield* readyToRun
-      const { settings, plugin } = ready
+      const { settings } = ready
 
       const found = yield* pagesFor(queued, settings).pipe(
         Effect.tap(({ outputFolder, pages, todo }) =>
@@ -843,7 +887,7 @@ export const MangaRpcLive = MangaRpc.toLayer(
         return
       }
 
-      const workflow = execute(run.id, settings, plugin, todo).pipe(
+      const workflow = execute(run.id, ready, todo).pipe(
         Effect.matchCauseEffect({
           onSuccess: ({ outcome, done, failed, space }) => {
             if (space !== undefined) {

@@ -4,6 +4,7 @@
 // breaks offers one layout, and a source with "broken" in its name fails. A warm message is written to
 // FAKE_WARM_FILE and answered as done; with FAKE_WARM_RELEASE it reports one of three shapes done and
 // reports the second and finishes only once that file exists. With FAKE_SILENT it never gets ready.
+// With FAKE_READS_AHEAD it reads every page before it waits for a translation, and doubts page 2.
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -17,12 +18,48 @@ if (process.env.FAKE_SILENT === undefined) {
   send({ event: 'ready', protocol: Number(process.env.FAKE_PROTOCOL ?? 2) })
 }
 
-const translate = (run, page, texts) =>
+const translate = (run, page, texts, details = {}) =>
   new Promise((resolve) => {
     nextId += 1
     waiting.set(nextId, resolve)
-    send({ event: 'translate', run, id: nextId, page, texts })
+    send({ event: 'translate', run, id: nextId, page, texts, ...details })
   })
+
+const finishPage = (run, page, output, reply) => {
+  if (reply.error) {
+    send({ event: 'page-failed', run, page, message: reply.error })
+  } else {
+    send({ event: 'page-done', run, page, output, regions: reply.translations.length })
+  }
+}
+
+const runAhead = async (run, pages) => {
+  const replies = pages.map((_, page) => {
+    send({ event: 'page-started', run, page })
+
+    const reply = translate(run, page, [`text ${page}`], {
+      panels: [0],
+      unsure: page === 1 ? [0] : [],
+    })
+
+    send({ event: 'stage', run, page, stage: 'translating' })
+
+    return reply
+  })
+
+  send({ event: 'pages-read', run })
+
+  for (const page of pages.keys()) {
+    send({ event: 'stage', run, page, stage: 'cleaning' })
+    send({ event: 'stage', run, page, stage: 'translating' })
+  }
+
+  await Promise.all(
+    replies.map(async (reply, page) => finishPage(run, page, pages[page].output, await reply)),
+  )
+
+  send({ event: 'run-done', run, cancelled, seconds: 1.5 })
+}
 
 const run = async ({ run, options, pages }) => {
   cancelled = false
@@ -34,6 +71,12 @@ const run = async ({ run, options, pages }) => {
 
   send({ event: 'loading-models', run })
   send({ event: 'models-loaded', run, device: 'cuda' })
+
+  if (process.env.FAKE_READS_AHEAD !== undefined) {
+    await runAhead(run, pages)
+
+    return
+  }
 
   for (const [page] of pages.entries()) {
     if (cancelled) {
@@ -54,17 +97,7 @@ const run = async ({ run, options, pages }) => {
       return
     }
 
-    if (reply.error) {
-      send({ event: 'page-failed', run, page, message: reply.error })
-    } else {
-      send({
-        event: 'page-done',
-        run,
-        page,
-        output: pages[page].output,
-        regions: reply.translations.length,
-      })
-    }
+    finishPage(run, page, pages[page].output, reply)
   }
 
   send({ event: 'run-done', run, cancelled: false, done: pages.length, failed: 0, seconds: 1.5 })

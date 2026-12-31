@@ -418,6 +418,7 @@ export const makeMangaImageTranslator = Effect.gen(function* () {
           PageFailed: ({ message }) => Effect.sync(() => (problem = message)),
           Failed: ({ message }) => Effect.sync(() => (problem = message)),
           LoadingModels: () => Effect.void,
+          PagesRead: () => Effect.void,
           PageStarted: () => Effect.void,
           Stage: () => Effect.void,
           Done: () => Effect.void,

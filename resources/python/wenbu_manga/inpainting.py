@@ -16,6 +16,21 @@ def text_boxes(mask: np.ndarray) -> list[Box]:
     return [(int(x), int(y), int(x + w), int(y + h)) for x, y, w, h, _ in stats[1:count]]
 
 
+def without_boxes(mask: np.ndarray, left_out: list[Box], kept: list[Box]) -> np.ndarray:
+    """The mask without some boxes, except where they overlap one that is kept."""
+
+    rest = mask.copy()
+
+    for x1, y1, x2, y2 in left_out:
+        rest[max(0, y1) : max(0, y2), max(0, x1) : max(0, x2)] = 0
+
+    for x1, y1, x2, y2 in kept:
+        area = np.s_[max(0, y1) : max(0, y2), max(0, x1) : max(0, x2)]
+        rest[area] = mask[area]
+
+    return rest
+
+
 def with_context(box: Box, width: int, height: int) -> Box:
     x1, y1, x2, y2 = box
     margin = max(MIN_CONTEXT, max(x2 - x1, y2 - y1) // 2)

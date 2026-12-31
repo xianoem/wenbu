@@ -42,17 +42,22 @@ PreparedPage Scanner::prepare(const Rgb& page) {
 }
 
 Found Scanner::find(const Rgb& page, const std::string& target, const std::filesystem::path& screenAi) {
-    return find(prepare(page), target, screenAi);
+    FoundText text = findText(prepare(page), target, screenAi);
+
+    if (text.blocks.empty()) {
+        return {{}, std::vector<uint8_t>(static_cast<size_t>(page.width) * page.height, 0)};
+    }
+
+    return {std::move(text.blocks), refineMask(page, text.rawMask, text.lines)};
 }
 
-Found Scanner::find(const PreparedPage& prepared, const std::string& target, const std::filesystem::path& screenAi) {
+FoundText Scanner::findText(const PreparedPage& prepared, const std::string& target, const std::filesystem::path& screenAi) {
     const Rgb& page = *prepared.page;
-    const Detection detection = detector_.detect(prepared.detector);
-    Found found;
+    Detection detection = detector_.detect(prepared.detector);
+    FoundText found;
 
     if (detection.lines.empty()) {
         prepared.features.wait();
-        found.mask.assign(static_cast<size_t>(page.width) * page.height, 0);
 
         return found;
     }
@@ -81,8 +86,6 @@ Found Scanner::find(const PreparedPage& prepared, const std::string& target, con
         }
     }
 
-    std::vector<std::array<cv::Point, 4>> lines;
-
     for (size_t i = 0; i < blocks.size(); i++) {
         if (readings[i].confidence < minimumConfidence) {
             continue;
@@ -95,13 +98,13 @@ Found Scanner::find(const PreparedPage& prepared, const std::string& target, con
         }
 
         for (const Line& line : blocks[i].lines) {
-            lines.push_back(line.pts);
+            found.lines.push_back(line.pts);
         }
 
         found.blocks.push_back({blocks[i], *text, readings[i], blockColours(page, boxOf(blocks[i]))});
     }
 
-    found.mask = refineMask(page, detection.rawMask, lines);
+    found.rawMask = std::move(detection.rawMask);
 
     return found;
 }
