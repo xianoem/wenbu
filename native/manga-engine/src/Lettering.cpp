@@ -5,6 +5,7 @@
 #include <cwctype>
 #include <fstream>
 #include <cctype>
+#include <numbers>
 #include <set>
 #include <stdexcept>
 
@@ -15,6 +16,7 @@
 #include "Fonts.hpp"
 #include "LetterFonts.hpp"
 #include "LetterLayout.hpp"
+#include "LetterShape.hpp"
 #include "PillowResize.hpp"
 #include "Utf8.hpp"
 #include "letter/Letter.h"
@@ -86,6 +88,12 @@ constexpr double defaultBorderWidth = 2;
 constexpr double editorPadding = 0.02;
 constexpr double fallbackPadding = 0.08;
 constexpr double safePadding = 5;
+// Text that turns by less, in degrees, is drawn straight.
+constexpr double straight = 0.01;
+// Letter heights as parts of the page: words are cut and boxes widened below the first, and below the second
+// no text is made smaller to match the rest of the page.
+constexpr double readableSize = 0.014;
+constexpr double comfortableSize = 0.02;
 
 std::vector<uint8_t> readBytes(const std::filesystem::path& file) {
     std::ifstream stream(file, std::ios::binary);
@@ -373,6 +381,14 @@ struct Lettering::Family {
     }
 };
 
+// A block's text as it is lettered, and how to measure it.
+struct Lettering::Prepared {
+    Text text;
+    const Family* family = nullptr;
+    std::vector<hb_feature_t> features;
+    Measure measure;
+};
+
 struct Lettering::Plan {
     Layout layout;
     const Family* family = nullptr;
@@ -433,18 +449,8 @@ Lettering::Family& Lettering::familyOf(const std::filesystem::path& folder) {
     return *families_.emplace(folder, std::move(family)).first->second;
 }
 
-std::optional<Lettering::Plan> Lettering::planBlock(const LetterBlock& block, const LetterBox& box,
-                                                    const std::optional<std::vector<uint8_t>>& mask,
-                                                    const LetterOptions& options, const std::optional<LineBreaking>& override) {
+std::optional<Lettering::Prepared> Lettering::prepare(const LetterBlock& block, const LetterOptions& options) {
     const std::optional<LetterSettings>& lettering = block.lettering;
-    const auto [x1, y1, x2, y2] = box;
-    const int boxWidth = x2 - x1;
-    const int boxHeight = y2 - y1;
-
-    if (boxWidth <= 0 || boxHeight <= 0) {
-        return std::nullopt;
-    }
-
     const bool uppercase = lettering && lettering->uppercase ? *lettering->uppercase : options.uppercase;
     Text translation = decodeUtf8(block.region.translation);
 
@@ -489,39 +495,11 @@ std::optional<Lettering::Plan> Lettering::planBlock(const LetterBlock& block, co
         return std::nullopt;
     }
 
-    const double padding = lettering ? editorPadding : fallbackPadding;
-    const std::optional<std::array<int, 4>> safe =
-        mask ? safeArea(*mask, boxWidth, boxHeight, safePadding) : std::nullopt;
-    double maxWidth = 0;
-    double maxHeight = 0;
-    double centreX = 0;
-    double centreY = 0;
-
-    if (!safe) {
-        maxWidth = boxWidth * (1 - 2 * padding);
-        maxHeight = boxHeight * (1 - 2 * padding);
-
-        if (maxWidth <= 0 || maxHeight <= 0) {
-            maxWidth = std::max(1, boxWidth);
-            maxHeight = std::max(1, boxHeight);
-        }
-
-        centreX = x1 + boxWidth / 2.0;
-        centreY = y1 + boxHeight / 2.0;
-    } else {
-        const auto [sx, sy, sw, sh] = *safe;
-
-        maxWidth = sw;
-        maxHeight = sh;
-        centreX = x1 + sx + sw / 2.0;
-        centreY = y1 + sy + sh / 2.0;
-    }
-
     const std::vector<hb_feature_t> features = regular.features();
     auto widths = std::make_shared<std::map<std::pair<int, Text>, double>>();
     Measure measure;
 
-    measure.width = [&family, &features, widths](const Text& line, int size) {
+    measure.width = [&family, features, widths](const Text& line, int size) {
         const auto key = std::pair{size, line};
 
         if (const auto cached = widths->find(key); cached != widths->end()) {
@@ -558,6 +536,55 @@ std::optional<Lettering::Plan> Lettering::planBlock(const LetterBlock& block, co
     };
     measure.metrics = [&regular](int size) { return lineMetrics(regular.data, size); };
 
+    return Prepared{layoutText, &family, features, measure};
+}
+
+std::optional<Lettering::Plan> Lettering::planBlock(const LetterBlock& block, const LetterBox& box,
+                                                    const std::optional<std::vector<uint8_t>>& mask,
+                                                    const LetterOptions& options, const std::optional<LineBreaking>& override) {
+    const std::optional<LetterSettings>& lettering = block.lettering;
+    const auto [x1, y1, x2, y2] = box;
+    const int boxWidth = x2 - x1;
+    const int boxHeight = y2 - y1;
+
+    if (boxWidth <= 0 || boxHeight <= 0) {
+        return std::nullopt;
+    }
+
+    const std::optional<Prepared> prepared = prepare(block, options);
+
+    if (!prepared) {
+        return std::nullopt;
+    }
+
+    const double padding = lettering ? editorPadding : fallbackPadding;
+    const std::optional<std::array<int, 4>> safe =
+        mask ? safeArea(*mask, boxWidth, boxHeight, safePadding) : std::nullopt;
+    double maxWidth = 0;
+    double maxHeight = 0;
+    double centreX = 0;
+    double centreY = 0;
+
+    if (!safe) {
+        maxWidth = boxWidth * (1 - 2 * padding);
+        maxHeight = boxHeight * (1 - 2 * padding);
+
+        if (maxWidth <= 0 || maxHeight <= 0) {
+            maxWidth = std::max(1, boxWidth);
+            maxHeight = std::max(1, boxHeight);
+        }
+
+        centreX = x1 + boxWidth / 2.0;
+        centreY = y1 + boxHeight / 2.0;
+    } else {
+        const auto [sx, sy, sw, sh] = *safe;
+
+        maxWidth = sw;
+        maxHeight = sh;
+        centreX = x1 + sx + sw / 2.0;
+        centreY = y1 + sy + sh / 2.0;
+    }
+
     LineBreaking breaking;
 
     if (override) {
@@ -583,23 +610,153 @@ std::optional<Lettering::Plan> Lettering::planBlock(const LetterBlock& block, co
         balloon = Balloon{&*mask, boxWidth, boxHeight, (*safe)[0], (*safe)[1]};
     }
 
-    std::optional<Layout> layout = optimalLayout(layoutText, maxWidth, maxHeight, measure, layoutOptions, balloon, mask.has_value());
+    std::optional<Layout> layout = optimalLayout(prepared->text, maxWidth, maxHeight, prepared->measure, layoutOptions, balloon, mask.has_value());
 
     if (!layout) {
         return std::nullopt;
     }
 
-    return Plan{*layout, &family, features, centreX, centreY};
+    return Plan{*layout, prepared->family, prepared->features, centreX, centreY};
 }
 
-void Lettering::letterBlock(Rgb& page, const LetterBlock& block, const Geometry& geometry, const LetterOptions& options) {
-    const auto [x1, y1, x2, y2] = geometry.box;
-    const std::optional<Plan> plan = planBlock(block, geometry.box, geometry.mask, options, std::nullopt);
+namespace {
 
-    if (!plan) {
-        return;
+// A bubble's room for text, seen along the text's own direction.
+struct Frame {
+    Room room;
+    LetterBox box{};
+    double angle = 0;
+    int side = 0;
+
+    // Where a point of the frame lies on the page.
+    std::array<double, 2> onPage(double x, double y) const {
+        if (side == 0) {
+            return {box[0] + x, box[1] + y};
+        }
+
+        const double turn = angle * std::numbers::pi / 180;
+        const double dx = x - side / 2.0;
+        const double dy = y - side / 2.0;
+
+        return {(box[0] + box[2]) / 2.0 + dx * std::cos(turn) - dy * std::sin(turn),
+                (box[1] + box[3]) / 2.0 + dx * std::sin(turn) + dy * std::cos(turn)};
+    }
+};
+
+std::optional<Frame> frameOf(const Geometry& geometry, double angle) {
+    const int width = geometry.box[2] - geometry.box[0];
+    const int height = geometry.box[3] - geometry.box[1];
+
+    if (!geometry.mask || width <= 0 || height <= 0) {
+        return std::nullopt;
     }
 
+    Frame frame{{}, geometry.box, angle, 0};
+    std::optional<Room> room;
+
+    if (std::abs(angle) <= straight) {
+        room = roomIn(*geometry.mask, width, height, safePadding);
+    } else {
+        frame.side = static_cast<int>(std::ceil(std::hypot(width, height)));
+
+        std::vector<uint8_t> turned(static_cast<size_t>(frame.side) * frame.side, 0);
+
+        for (int y = 0; y < frame.side; y++) {
+            for (int x = 0; x < frame.side; x++) {
+                const auto [pageX, pageY] = frame.onPage(x + 0.5, y + 0.5);
+                const int column = static_cast<int>(std::floor(pageX)) - geometry.box[0];
+                const int row = static_cast<int>(std::floor(pageY)) - geometry.box[1];
+
+                if (column >= 0 && column < width && row >= 0 && row < height) {
+                    turned[static_cast<size_t>(y) * frame.side + x] = (*geometry.mask)[static_cast<size_t>(row) * width + column];
+                }
+            }
+        }
+
+        room = roomIn(turned, frame.side, frame.side, safePadding);
+    }
+
+    if (!room) {
+        return std::nullopt;
+    }
+
+    frame.room = std::move(*room);
+
+    return frame;
+}
+
+}
+
+std::vector<std::optional<Lettering::Plan>> Lettering::planPage(const Rgb& page, const std::vector<const LetterBlock*>& blocks,
+                                                                std::vector<Geometry>& geometries, const LetterOptions& options) {
+    // A strip is many screens tall, and a spread is two pages wide.
+    const double pageSize = std::min<double>(page.height, page.width * 1.5);
+    const auto sized = [&](double part) { return std::max(options.minFontSize, static_cast<int>(std::lround(pageSize * part))); };
+    std::vector<std::optional<Prepared>> prepared;
+    std::vector<std::optional<Frame>> frames;
+    std::vector<std::optional<ShapedLayout>> layouts;
+    std::vector<TextSize> sizes;
+    ShapeOptions shape{options.minFontSize, options.maxFontSize, sized(readableSize)};
+
+    for (size_t i = 0; i < blocks.size(); i++) {
+        prepared.push_back(prepare(*blocks[i], options));
+        frames.push_back(frameOf(geometries[i], blocks[i]->region.angle));
+        layouts.push_back(prepared[i] && frames[i] ? shapedLayout(prepared[i]->text, frames[i]->room, prepared[i]->measure, shape)
+                                                   : std::nullopt);
+    }
+
+    for (size_t i = 0; i < blocks.size(); i++) {
+        if (layouts[i] && layouts[i]->layout.fontSize < shape.readableSize && std::abs(blocks[i]->region.angle) <= straight) {
+            const auto& [left, top, right, bottom] = blocks[i]->region.xyxy;
+            const LetterBox text{static_cast<int>(left), static_cast<int>(top), static_cast<int>(right), static_cast<int>(bottom)};
+            std::vector<LetterBox> others;
+
+            for (size_t j = 0; j < geometries.size(); j++) {
+                if (j != i) {
+                    others.push_back(geometries[j].box);
+                }
+            }
+
+            Geometry wide = widened(page, geometries[i], text, others, (geometries[i].box[2] - geometries[i].box[0]) / 2);
+            std::optional<Frame> frame = frameOf(wide, 0);
+            std::optional<ShapedLayout> layout =
+                frame ? shapedLayout(prepared[i]->text, frame->room, prepared[i]->measure, shape) : std::nullopt;
+
+            if (layout && layout->layout.fontSize > layouts[i]->layout.fontSize) {
+                geometries[i] = std::move(wide);
+                frames[i] = std::move(frame);
+                layouts[i] = std::move(layout);
+            }
+        }
+
+        sizes.push_back({layouts[i] ? layouts[i]->layout.fontSize : 0, blocks[i]->sourceSize});
+    }
+
+    const std::vector<int> largest = evenSizes(sizes, sized(comfortableSize));
+    std::vector<std::optional<Plan>> plans;
+
+    for (size_t i = 0; i < blocks.size(); i++) {
+        if (!layouts[i]) {
+            plans.push_back(planBlock(*blocks[i], geometries[i].box, geometries[i].mask, options, std::nullopt));
+
+            continue;
+        }
+
+        if (layouts[i]->layout.fontSize > largest[i]) {
+            shape.maxFontSize = largest[i];
+            layouts[i] = shapedLayout(prepared[i]->text, frames[i]->room, prepared[i]->measure, shape).value_or(*layouts[i]);
+        }
+
+        const auto [x, y] = frames[i]->onPage(frames[i]->room.centreX, layouts[i]->centreY);
+
+        plans.push_back(Plan{layouts[i]->layout, prepared[i]->family, prepared[i]->features, x, y});
+    }
+
+    return plans;
+}
+
+void Lettering::letterBlock(Rgb& page, const LetterBlock& block, const Geometry& geometry, const Plan& plan, const LetterOptions& options) {
+    const auto [x1, y1, x2, y2] = geometry.box;
     const int cx1 = std::max(0, x1);
     const int cy1 = std::max(0, y1);
     const int cx2 = std::min(page.width, x2);
@@ -620,16 +777,16 @@ void Lettering::letterBlock(Rgb& page, const LetterBlock& block, const Geometry&
 
     // draw_layout: the lines centred on the target, each line centred in the widest, laid around the origin
     // when the canvas turns.
-    const Layout& layout = plan->layout;
+    const Layout& layout = plan.layout;
     const double fontSize = static_cast<double>(layout.fontSize) * factor;
     const double ascent = layout.metrics.ascent * factor;
     const double descent = layout.metrics.descent * factor;
     const double lineHeight = layout.lineHeight * factor;
     const double maxLineWidth = layout.maxLineWidth * factor;
     const double rotation = block.region.angle;
-    const bool rotated = std::abs(rotation) > 0.01;
-    const double centreX = (plan->centreX - cx1) * factor;
-    const double centreY = (plan->centreY - cy1) * factor;
+    const bool rotated = std::abs(rotation) > straight;
+    const double centreX = (plan.centreX - cx1) * factor;
+    const double centreY = (plan.centreY - cy1) * factor;
     const double originX = rotated ? 0 : centreX;
     const double originY = rotated ? 0 : centreY;
     const double blockLeft = originX - maxLineWidth / 2;
@@ -645,8 +802,8 @@ void Lettering::letterBlock(Rgb& page, const LetterBlock& block, const Geometry&
         double cursor = blockLeft + (maxLineWidth - line.width * factor) / 2 + (rightToLeft ? line.width * factor : 0);
 
         for (const auto& [segment, style] : parseStyledSegments(line.textWithMarkers)) {
-            const Font& font = plan->family->drawn(style);
-            const Font::Shaped shaped = font.shape(segment, fontSize, plan->features);
+            const Font& font = plan.family->drawn(style);
+            const Font::Shaped shaped = font.shape(segment, fontSize, plan.features);
 
             if (shaped.glyphs.empty()) {
                 continue;
@@ -743,11 +900,24 @@ Rgb Lettering::render(const Rgb& page, const Rgb& original, const std::vector<Le
         return page;
     }
 
-    const std::vector<Geometry> constrained = constrainGeometries(regions, geometries);
+    std::vector<Geometry> constrained = constrainGeometries(regions, geometries);
+    const bool edited = std::any_of(shown.begin(), shown.end(), [](const LetterBlock* block) { return block->lettering.has_value(); });
+    std::vector<std::optional<Plan>> plans;
+
+    if (edited) {
+        for (size_t index = 0; index < shown.size(); index++) {
+            plans.push_back(planBlock(*shown[index], constrained[index].box, constrained[index].mask, options, std::nullopt));
+        }
+    } else {
+        plans = planPage(original, shown, constrained, options);
+    }
+
     Rgb result = page;
 
     for (size_t index = 0; index < shown.size(); index++) {
-        letterBlock(result, *shown[index], constrained[index], options);
+        if (plans[index]) {
+            letterBlock(result, *shown[index], constrained[index], *plans[index], options);
+        }
     }
 
     return result;

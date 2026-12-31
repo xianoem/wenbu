@@ -20,25 +20,6 @@ bool isCloser(const Text& text) {
     return allOf(text, U")]}’”'\"");
 }
 
-std::vector<Text> glueTrailingPunctuation(const std::vector<Text>& tokens, bool detach) {
-    std::vector<Text> glued;
-
-    for (const Text& token : tokens) {
-        const std::optional<StyledRun> run = styledRunAtStart(token);
-        const Text content = run ? run->content(token) : token;
-
-        if (detach && isEllipsisToken(content)) {
-            glued.push_back(token);
-        } else if (!glued.empty() && (isTrailingPunctuation(content) || isCloser(content))) {
-            glued.back() += token;
-        } else {
-            glued.push_back(token);
-        }
-    }
-
-    return glued;
-}
-
 std::vector<Text> splitOnNewlines(const Text& text) {
     std::vector<Text> parts;
     size_t start = 0;
@@ -188,6 +169,25 @@ bool collides(const std::vector<LayoutLine>& lines, const Balloon& balloon, doub
     return false;
 }
 
+}
+
+std::vector<Text> glueTrailingPunctuation(const std::vector<Text>& tokens, bool detach) {
+    std::vector<Text> glued;
+
+    for (const Text& token : tokens) {
+        const std::optional<StyledRun> run = styledRunAtStart(token);
+        const Text content = run ? run->content(token) : token;
+
+        if (detach && isEllipsisToken(content)) {
+            glued.push_back(token);
+        } else if (!glued.empty() && (isTrailingPunctuation(content) || isCloser(content))) {
+            glued.back() += token;
+        } else {
+            glued.push_back(token);
+        }
+    }
+
+    return glued;
 }
 
 std::optional<Layout> optimalLayout(const Text& text, double maxWidth, double maxHeight, const Measure& measure,

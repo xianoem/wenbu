@@ -291,6 +291,7 @@ RunResult Runner::run(const std::vector<RunPage>& pages, const RunSettings& sett
             letter.region.angle = block.block.angle;
             letter.fg = block.colours.fg;
             letter.bg = block.colours.bg;
+            letter.sourceSize = block.block.fontSize;
             blocks.push_back(letter);
         }
 

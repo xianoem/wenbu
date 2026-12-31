@@ -36,6 +36,10 @@ Geometry renderGeometry(const Rgb& page, const LetterRegion& region);
 // _constrain_render_geometries: overlapping boxes are split halfway between their blocks' centres.
 std::vector<Geometry> constrainGeometries(const std::vector<LetterRegion>& regions, const std::vector<Geometry>& geometries);
 
+// The geometry with its box and mask extended sideways over blank paper, at most `reach` pixels each way and
+// never into the boxes in `others`. Leaves out ink outside `text`, the block's own text that gets cleaned.
+Geometry widened(const Rgb& page, const Geometry& geometry, const LetterBox& text, const std::vector<LetterBox>& others, int reach);
+
 // calculate_centroid_expansion_box: the largest box centred on the balloon's middle whose pixels stay
 // `padding` away from its edge, as x, y, width and height inside the mask.
 std::optional<std::array<int, 4>> safeArea(const std::vector<uint8_t>& mask, int width, int height, double padding);

@@ -49,6 +49,9 @@ struct Balloon {
     int top = 0;
 };
 
+// Tokens with punctuation of its own joined to the word before it, except a detached ellipsis.
+std::vector<Text> glueTrailingPunctuation(const std::vector<Text>& tokens, bool detach);
+
 // find_optimal_layout.
 std::optional<Layout> optimalLayout(const Text& text, double maxWidth, double maxHeight, const Measure& measure,
                                     const LayoutOptions& options, const std::optional<Balloon>& balloon, bool hasMask);

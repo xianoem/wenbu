@@ -24,6 +24,7 @@
 #include "Colours.hpp"
 #include "Kumiko.hpp"
 #include "LetterGeometry.hpp"
+#include "LetterShape.hpp"
 #include "LineBreaking.hpp"
 #include "MaskRefine.hpp"
 #include "Letter.h"
@@ -886,6 +887,200 @@ void glyphs(const std::filesystem::path& fonts, const engine::Json& expected) {
     }
 }
 
+std::vector<uint8_t> ellipse(int width, int height) {
+    std::vector<uint8_t> mask(static_cast<size_t>(width) * height);
+
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            const double dx = (x + 0.5 - width / 2.0) / (width / 2.0);
+            const double dy = (y + 0.5 - height / 2.0) / (height / 2.0);
+
+            mask[static_cast<size_t>(y) * width + x] = dx * dx + dy * dy <= 1 ? 255 : 0;
+        }
+    }
+
+    return mask;
+}
+
+std::string wordsOf(const engine::Layout& layout) {
+    std::string words;
+
+    for (const engine::LayoutLine& line : layout.lines) {
+        words += (words.empty() ? "" : " ") + engine::encodeUtf8(line.textWithMarkers);
+    }
+
+    return words;
+}
+
+void letterShape() {
+    engine::Measure measure;
+
+    measure.width = [](const engine::Text& line, int size) { return fixtureWidth(line) * size / 14; };
+    measure.metrics = [](int size) { return engine::LineMetrics{-0.8 * size, 0.2 * size, 0}; };
+
+    const int side = 240;
+    const std::vector<uint8_t> balloon = ellipse(side, side);
+    const std::optional<engine::Room> room = engine::roomIn(balloon, side, side, 5);
+    const engine::Text sentence = U"I really thought that this would all be over by now";
+    const auto round = engine::shapedLayout(sentence, *room, measure, {4, 100});
+    const std::array<int, 4> safe = *engine::safeArea(balloon, side, side, 5);
+    const auto boxed = engine::optimalLayout(sentence, safe[2], safe[3], measure, engine::LayoutOptions{.minFontSize = 4},
+                                             engine::Balloon{&balloon, side, side, safe[0], safe[1]}, true);
+    bool inside = round.has_value();
+
+    for (size_t i = 0; inside && i < round->layout.lines.size(); i++) {
+        const double lines = static_cast<double>(round->layout.lines.size());
+        const double middle = round->centreY + (static_cast<double>(i) + 0.5 - lines / 2) * round->layout.lineHeight;
+        const double left = room->centreX - round->layout.lines[i].width / 2;
+
+        inside = left >= 0 && balloon[static_cast<size_t>(middle) * side + static_cast<size_t>(left)] == 255;
+    }
+
+    check(inside, "keeps every line inside a round balloon");
+    check(round && boxed && round->layout.fontSize >= boxed->fontSize, "letters a round balloon at least as large as its middle box");
+    check(round && wordsOf(round->layout) == engine::encodeUtf8(sentence), "keeps the words and their order");
+
+    const std::vector<uint8_t> tall = ellipse(220, 440);
+    const auto centred = engine::shapedLayout(U"NO WAY", *engine::roomIn(tall, 220, 440, 5), measure, {4, 100});
+
+    check(centred && std::abs(centred->centreY - 220) < 1, "centres the text when it fits there");
+
+    const engine::Room narrow{45, std::vector<double>(300, 90)};
+    const engine::Text shout = U"SERIOUSLY! I WOULDN'T";
+    const auto whole = engine::shapedLayout(shout, narrow, measure, {4, 100});
+    const auto small = engine::shapedLayout(shout, narrow, measure, {4, 100, 40});
+
+    check(whole && wordsOf(whole->layout) == "SERIOUSLY! I WOULDN'T", "makes the text smaller before it cuts a word");
+    check(whole && small && small->layout.fontSize > whole->layout.fontSize && small->layout.fontSize <= 40 &&
+              wordsOf(small->layout).find("- ") != std::string::npos,
+          "cuts a word when whole words are too small to read");
+
+    const auto russian = engine::shapedLayout(U"ПРЕДСТАВЛЕНИЕ", {40, std::vector<double>(300, 80)}, measure, {4, 100, 60});
+
+    check(russian && russian->layout.lines.size() == 2 && wordsOf(russian->layout).find("- ") != std::string::npos,
+          "cuts a long word of another language in its middle");
+
+    const auto trailing = engine::shapedLayout(U"WELL...", {40, std::vector<double>(300, 80)}, measure, {4, 100, 60});
+
+    check(trailing && wordsOf(trailing->layout) == "WELL ...", "puts trailing dots on their own line before the text gets small");
+
+    std::vector<double> bulge(300, 90);
+
+    std::fill(bulge.begin() + 145, bulge.begin() + 155, 400);
+
+    const auto between = engine::shapedLayout(shout, {200, bulge}, measure, {4, 100, 40});
+
+    check(between && wordsOf(between->layout).find("- ") != std::string::npos, "cuts a word by the row it is on, not the widest one");
+
+    const auto thrice = engine::shapedLayout(U"EMBARRASSING", {40, std::vector<double>(300, 80)}, measure, {4, 100, 60});
+
+    check(thrice && thrice->layout.lines.size() <= 2, "cuts a word once at most");
+
+    const auto compound = engine::shapedLayout(U"T-THAT WELL-KNOWN MAN", {40, std::vector<double>(300, 80)}, measure, {4, 100});
+
+    check(compound && wordsOf(compound->layout) == "T-THAT WELL- KNOWN MAN", "breaks a compound at its hyphen, but not a stutter");
+
+    const auto named = engine::shapedLayout(U"THANK YOU, KANEDA-KUN!", {40, std::vector<double>(300, 80)}, measure, {4, 100});
+
+    check(named && wordsOf(named->layout).ends_with("KANEDA-KUN!"), "keeps a name and its honorific on one line");
+
+    const auto japanese = engine::shapedLayout(U"今日はとてもいい天気ですね。", narrow, measure, {4, 30});
+
+    check(japanese && japanese->layout.lines.size() > 1 && japanese->layout.lines[0].textWithMarkers.find(U' ') == engine::Text::npos,
+          "breaks Japanese between characters without spaces");
+    check(!engine::shapedLayout(sentence, {5, std::vector<double>(20, 10)}, measure, {12, 100}), "gives nothing when no size fits");
+    check(!engine::roomIn(std::vector<uint8_t>(400, 0), 20, 20, 5), "finds no room in an empty mask");
+}
+
+void wordCuts() {
+    const auto cut = [](const engine::Text& word) {
+        std::string shown;
+        size_t start = 0;
+
+        for (const size_t at : engine::syllableCuts(word)) {
+            shown += engine::encodeUtf8(word.substr(start, at - start)) + "|";
+            start = at;
+        }
+
+        return shown + engine::encodeUtf8(word.substr(start));
+    };
+
+    check(cut(U"SOMETHING") == "SO|ME|THING", "cuts a word between its syllables");
+    check(cut(U"husband,") == "hus|band,", "cuts between two consonants, whatever the case");
+    check(cut(U"BOYFRIEND") == "BOY|FRIEND", "keeps two consonants that are said together");
+    check(cut(U"THANKS!") == "THANKS!" && cut(U"WOULDN'T") == "WOULDN'T", "never cuts a word of one syllable");
+    check(cut(U"BEFORE...") == "BE|FORE...", "does not leave a silent ending on its own line");
+    check(cut(U"KANEDA-KUN") == "KANEDA-|KUN", "cuts a name only before its honorific");
+    check(cut(U"T-THAT'S") == "T-THAT'S", "does not cut a stutter");
+}
+
+void widerRoom() {
+    // White paper with a balloon's outline at x 40 and x 260; the block's own box ends at 120 and 180.
+    engine::Rgb page{300, 200, std::vector<uint8_t>(300 * 200 * 3, 255)};
+
+    for (int y = 0; y < page.height; y++) {
+        for (const int x : {40, 260}) {
+            std::fill_n(page.data.begin() + (y * page.width + x) * 3, 3, static_cast<uint8_t>(0));
+        }
+    }
+
+    const engine::Geometry thin{{120, 20, 180, 180}, std::vector<uint8_t>(60 * 160, 255)};
+    const engine::LetterBox text{140, 60, 160, 140};
+    const engine::Geometry wide = engine::widened(page, thin, text, {}, 200);
+
+    check(wide.box[0] == 41 && wide.box[2] == 260, "widens a thin box over blank paper up to the outline");
+    check(wide.box[1] == 20 && wide.box[3] == 180 && wide.mask && wide.mask->size() == 219 * 160, "keeps the box's height");
+    check(engine::widened(page, thin, text, {}, 30).box == engine::LetterBox{90, 20, 210, 180}, "widens no further than it may");
+    check(engine::widened(page, thin, text, {{200, 100, 240, 150}}, 200).box[2] <= 198, "stays clear of other text");
+    check(engine::widened(page, thin, text, {{200, 185, 240, 199}}, 200).box[2] == 260, "ignores text above or below it");
+
+    engine::Rgb drawn = page;
+
+    for (int y = 90; y < 100; y++) {
+        std::fill_n(drawn.data.begin() + (y * page.width + 125) * 3, 60, static_cast<uint8_t>(0));
+    }
+
+    const engine::Geometry clear = engine::widened(drawn, thin, text, {}, 200);
+    const auto covers = [&](int x, int y) { return (*clear.mask)[static_cast<size_t>(y - clear.box[1]) * (clear.box[2] - clear.box[0]) + x - clear.box[0]] != 0; };
+
+    check(!covers(130, 95) && covers(150, 95) && covers(130, 50), "keeps off ink that is not the block's own text");
+
+    engine::Geometry low = thin;
+
+    std::fill_n(low.mask->begin(), 60 * 40, static_cast<uint8_t>(0));
+
+    const engine::Geometry lower = engine::widened(page, low, text, {}, 200);
+
+    check(std::count(lower.mask->begin(), lower.mask->begin() + 219 * 40, 255) == 0 && (*lower.mask)[219 * 40] == 255,
+          "adds nothing to rows above or below the balloon");
+
+    engine::Geometry closed = thin;
+
+    for (size_t i = 0; i < closed.mask->size(); i++) {
+        (*closed.mask)[i] = i % 60 < 5 || i % 60 >= 55 ? 0 : 255;
+    }
+
+    check(engine::widened(page, closed, text, {}, 200).box == wide.box, "widens a mask that ends on blank paper inside its box");
+
+    for (int y = 0; y < page.height; y++) {
+        for (const int x : {126, 173}) {
+            std::fill_n(page.data.begin() + (y * page.width + x) * 3, 3, static_cast<uint8_t>(0));
+        }
+    }
+
+    check(engine::widened(page, closed, text, {}, 200).box == thin.box, "leaves a mask that ends at an outline");
+}
+
+void evenedSizes() {
+    const std::vector<int> same = engine::evenSizes({{20, 30}, {22, 30}, {24, 30}, {90, 30}}, 10);
+    const std::vector<int> shouted = engine::evenSizes({{20, 30}, {22, 30}, {24, 30}, {90, 60}}, 10);
+
+    check(same[3] <= 36, "keeps a short line in a large bubble near the page's size");
+    check(shouted[3] > same[3] + 10, "lets text that was larger on the page stay larger");
+    check(engine::evenSizes({{12, 30}, {40, 30}}, 25)[1] == 25, "keeps a comfortable size beside a crowded bubble");
+    check(engine::evenSizes({{0, 0}, {40, 30}}, 25)[1] >= 40, "ignores blocks without a size");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -925,6 +1120,10 @@ int main(int argc, char** argv) {
     guarded("LaMa windows", [&] { lamaWindows(); });
     guarded("line breaking", [&] { lineBreaking(fixtures); });
     guarded("letter geometry", [&] { letterGeometry(fixtures); });
+    guarded("letter shape", [] { letterShape(); });
+    guarded("word cuts", [] { wordCuts(); });
+    guarded("wider room", [] { widerRoom(); });
+    guarded("even sizes", [] { evenedSizes(); });
 
     if (argc > 3) {
         const engine::Json skia = readJson(engine::pathOf(argv[3]));

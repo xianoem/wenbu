@@ -72,6 +72,8 @@ std::optional<std::vector<Text>> tryHyphenateWord(const Text& text, size_t minLe
 // ^(\.{2,})[)\]}’”'"]*$
 bool isEllipsisToken(const Text& text);
 
+bool needsSpaceBetween(const Text& left, const Text& right, bool detachEllipsis);
+
 Text joinTokens(const std::vector<Text>& tokens, bool detachEllipsis);
 
 using Width = std::function<double(const Text&)>;

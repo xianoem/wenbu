@@ -187,7 +187,7 @@ add_library(engine-core STATIC src/Images.cpp src/Protocol.cpp src/Runtime.cpp s
     src/Detector.cpp src/PySet.cpp src/Kumiko.cpp src/TextMerge.cpp src/MaskRefine.cpp
     src/Utf8.cpp src/PillowResize.cpp src/ReaderInput.cpp src/Tokenizer.cpp src/TextFilter.cpp src/Colours.cpp
     src/Reader.cpp src/CleanPlan.cpp src/Inpaint.cpp src/Scanner.cpp src/EngineOps.cpp src/LineBreaking.cpp
-    src/LetterFonts.cpp src/LetterLayout.cpp src/LetterGeometry.cpp src/Lettering.cpp src/Runner.cpp src/Service.cpp src/Fonts.cpp src/ScreenAi.cpp src/Pictures.cpp ${pyclipper_SOURCE_DIR}/src/clipper.cpp)
+    src/LetterFonts.cpp src/LetterLayout.cpp src/LetterShape.cpp src/LetterGeometry.cpp src/Lettering.cpp src/Runner.cpp src/Service.cpp src/Fonts.cpp src/ScreenAi.cpp src/Pictures.cpp ${pyclipper_SOURCE_DIR}/src/clipper.cpp)
 set_source_files_properties(${pyclipper_SOURCE_DIR}/src/clipper.cpp PROPERTIES COMPILE_OPTIONS /W0)
 target_include_directories(engine-core PUBLIC src ${OPENCV_INCLUDES} ${PNG_INCLUDES} ${json_SOURCE_DIR}
     ${pyclipper_SOURCE_DIR}/src

@@ -49,6 +49,8 @@ struct LetterBlock {
     LetterRegion region;
     std::array<int, 3> fg{0, 0, 0};
     std::array<int, 3> bg{255, 255, 255};
+    // The size of its text on the original page, 0 when unknown.
+    double sourceSize = 0;
     // Present, even empty, for every block the editor sends; absent in folder runs.
     std::optional<LetterSettings> lettering;
 };
@@ -79,12 +81,18 @@ public:
     struct Family;
 
 private:
+    struct Prepared;
     struct Plan;
 
     Family& familyOf(const std::filesystem::path& folder);
+    std::optional<Prepared> prepare(const LetterBlock& block, const LetterOptions& options);
     std::optional<Plan> planBlock(const LetterBlock& block, const LetterBox& box, const std::optional<std::vector<uint8_t>>& mask,
                                   const LetterOptions& options, const std::optional<LineBreaking>& override);
-    void letterBlock(Rgb& page, const LetterBlock& block, const Geometry& geometry, const LetterOptions& options);
+    // How a folder run letters its blocks: by the shape of their bubbles, as large as reads well. Widens the
+    // geometry of a block whose text would be small.
+    std::vector<std::optional<Plan>> planPage(const Rgb& page, const std::vector<const LetterBlock*>& blocks,
+                                              std::vector<Geometry>& geometries, const LetterOptions& options);
+    void letterBlock(Rgb& page, const LetterBlock& block, const Geometry& geometry, const Plan& plan, const LetterOptions& options);
 
     std::mutex lock_;
     std::map<std::filesystem::path, std::unique_ptr<Family>> families_;

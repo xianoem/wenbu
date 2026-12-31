@@ -20,6 +20,13 @@ constexpr double fallbackMinExpand = 1.35;
 constexpr double fallbackMaxExpand = 2.75;
 constexpr int renderBoxGap = 2;
 constexpr int minRenderBox = 4;
+// How far a pixel's colour may be from the paper's, which a scan or JPEG never keeps exactly even.
+constexpr int paperTolerance = 24;
+// A mask may cover the balloon's outline, so this many pixels inside its edge must be paper to grow past it.
+constexpr int outlineReach = 4;
+constexpr int inkContrast = 96;
+// Letters reach a little past the box around them.
+constexpr int textMargin = 8;
 
 int rounded(double value) {
     return static_cast<int>(roundHalfEven(value));
@@ -405,6 +412,138 @@ std::vector<Geometry> constrainGeometries(const std::vector<LetterRegion>& regio
     }
 
     return constrained;
+}
+
+Geometry widened(const Rgb& page, const Geometry& geometry, const LetterBox& text, const std::vector<LetterBox>& others, int reach) {
+    const auto [x1, y1, x2, y2] = geometry.box;
+    const int width = x2 - x1;
+    const int height = y2 - y1;
+
+    if (!geometry.mask || width <= 0 || height <= 0) {
+        return geometry;
+    }
+
+    const auto pixel = [&](int x, int y) { return page.data.data() + (static_cast<size_t>(y) * page.width + x) * 3; };
+    const auto masked = [&](int x, int y) { return (*geometry.mask)[static_cast<size_t>(y - y1) * width + x - x1] != 0; };
+    std::array<std::array<size_t, 256>, 3> counts{};
+    size_t total = 0;
+
+    for (int y = y1; y < y2; y++) {
+        for (int x = x1; x < x2; x++) {
+            if (masked(x, y)) {
+                total++;
+
+                for (size_t c = 0; c < 3; c++) {
+                    counts[c][pixel(x, y)[c]]++;
+                }
+            }
+        }
+    }
+
+    std::array<int, 3> paper{};
+
+    for (size_t c = 0; c < 3; c++) {
+        size_t seen = counts[c][0];
+
+        while (paper[c] < 255 && seen * 2 < total) {
+            seen += counts[c][static_cast<size_t>(++paper[c])];
+        }
+    }
+
+    const auto contrast = [&](int x, int y) {
+        const uint8_t* at = pixel(x, y);
+
+        return std::max({std::abs(at[0] - paper[0]), std::abs(at[1] - paper[1]), std::abs(at[2] - paper[2])});
+    };
+    const auto blank = [&](int x, int y) { return contrast(x, y) <= paperTolerance; };
+    const auto drawn = [&](int x, int y) {
+        const bool own = x >= text[0] - textMargin && x < text[2] + textMargin && y >= text[1] - textMargin && y < text[3] + textMargin;
+
+        return !own && contrast(x, y) > inkContrast;
+    };
+    int first = std::max(0, x1 - reach);
+    int last = std::min(page.width, x2 + reach);
+
+    for (const LetterBox& other : others) {
+        if (other[3] + renderBoxGap <= y1 || y2 + renderBoxGap <= other[1]) {
+            continue;
+        }
+
+        if (other[0] + other[2] < x1 + x2) {
+            first = std::max(first, std::min(x1, other[2] + renderBoxGap));
+        } else {
+            last = std::min(last, std::max(x2, other[0] - renderBoxGap));
+        }
+    }
+
+    // Whether the row's paper goes on past `x`, an edge of the mask, seen from just inside it.
+    const auto open = [&](int x, int y, int inwards) {
+        for (int step = 0; step < outlineReach; step++) {
+            const int at = x + step * inwards;
+
+            if (at < x1 || at >= x2 || !masked(at, y) || !blank(at, y)) {
+                return false;
+            }
+        }
+
+        return true;
+    };
+    std::vector<std::array<int, 2>> rows;
+    LetterBox box = geometry.box;
+
+    for (int y = y1; y < y2; y++) {
+        int left = x1;
+        int right = x2;
+
+        while (left < x2 && !masked(left, y)) {
+            left++;
+        }
+
+        while (right > left && !masked(right - 1, y)) {
+            right--;
+        }
+
+        if (left < right && open(left, y, 1)) {
+            while (left > first && blank(left - 1, y)) {
+                left--;
+            }
+        }
+
+        if (left < right && open(right - 1, y, -1)) {
+            while (right < last && blank(right, y)) {
+                right++;
+            }
+        }
+
+        rows.push_back({left, right});
+        box[0] = std::min(box[0], left);
+        box[2] = std::max(box[2], right);
+    }
+
+    const int wide = box[2] - box[0];
+    std::vector<uint8_t> mask(static_cast<size_t>(wide) * height, 0);
+
+    for (int y = y1; y < y2; y++) {
+        const auto [left, right] = rows[static_cast<size_t>(y - y1)];
+        uint8_t* row = mask.data() + static_cast<size_t>(y - y1) * wide - box[0];
+        int firstMasked = x2;
+        int lastMasked = x1;
+
+        for (int x = x1; x < x2; x++) {
+            if (masked(x, y)) {
+                row[x] = drawn(x, y) ? 0 : 255;
+                firstMasked = std::min(firstMasked, x);
+                lastMasked = x + 1;
+            }
+        }
+
+        if (firstMasked < lastMasked) {
+            std::fill(row + left, row + firstMasked, static_cast<uint8_t>(255));
+            std::fill(row + lastMasked, row + right, static_cast<uint8_t>(255));
+        }
+    }
+
+    return {box, std::move(mask)};
 }
 
 std::optional<std::array<int, 4>> safeArea(const std::vector<uint8_t>& mask, int width, int height, double padding) {

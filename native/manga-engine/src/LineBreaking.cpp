@@ -161,14 +161,6 @@ bool isCjkToken(const Text& token) {
     return !content.empty() && std::all_of(content.begin(), content.end(), [](char32_t c) { return isCjkOnly(c); });
 }
 
-bool needsSpaceBetween(const Text& left, const Text& right, bool detachEllipsis) {
-    if (isCjkToken(left) && isCjkToken(right)) {
-        return false;
-    }
-
-    return !(detachEllipsis && isEllipsisToken(styledContent(right)));
-}
-
 std::pair<Text, Text> splitWithHyphen(const Text& base, size_t index) {
     const char32_t before = index > 0 ? base[index - 1] : 0;
     Text left;
@@ -443,6 +435,14 @@ std::optional<std::vector<Text>> tryHyphenateWord(const Text& text, size_t minLe
     }
 
     return std::nullopt;
+}
+
+bool needsSpaceBetween(const Text& left, const Text& right, bool detachEllipsis) {
+    if (isCjkToken(left) && isCjkToken(right)) {
+        return false;
+    }
+
+    return !(detachEllipsis && isEllipsisToken(styledContent(right)));
 }
 
 bool isEllipsisToken(const Text& text) {
