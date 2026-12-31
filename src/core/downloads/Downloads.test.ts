@@ -442,6 +442,7 @@ describe('Downloads', () => {
       yield* mangaTranslation.register({
         ready: Effect.succeed(true),
         translate: (gallery) => Effect.sync(() => translated.push(gallery)),
+        busy: () => Effect.succeed(false),
       })
 
       const notices = yield* background.notices
@@ -634,6 +635,7 @@ describe('Downloads', () => {
       yield* mangaTranslation.register({
         ready: Effect.succeed(true),
         translate: (gallery) => Effect.sync(() => translated.push(gallery)),
+        busy: () => Effect.succeed(false),
       })
 
       const notices = yield* background.notices

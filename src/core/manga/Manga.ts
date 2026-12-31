@@ -1059,6 +1059,21 @@ export const MangaRpcLive = MangaRpc.toLayer(
       yield* enqueue({ folder: folder.trim(), redoBefore: yield* now }, settings)
     })
 
+    const busy = Effect.fnUntraced(function* (gallery: string) {
+      const path = Context.get(files, Path.Path)
+      const wanted = path.resolve(gallery).toLowerCase()
+      const waiting = (yield* SubscriptionRef.get(queue)).folders
+      const running = (yield* SubscriptionRef.get(runs)).filter((run) => run.status === 'running')
+
+      return [...running, ...waiting].some(({ folder, redoBefore }) => {
+        const inUse = path.resolve(folder).toLowerCase()
+
+        return (
+          inUse === wanted || (redoBefore === undefined && wanted.startsWith(`${inUse}${path.sep}`))
+        )
+      })
+    })
+
     const cancel = Effect.fn('Manga.cancel')(function* (runId: string) {
       const current = (yield* SubscriptionRef.get(runs)).find((run) => run.id === runId)
       const run = yield* SubscriptionRef.get(handle)
@@ -1108,6 +1123,7 @@ export const MangaRpcLive = MangaRpc.toLayer(
           return yield* new MangaError({ reason: 'invalid', message: refused.message })
         }
       }),
+      busy,
     })
 
     return MangaRpc.of({

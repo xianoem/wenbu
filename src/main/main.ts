@@ -45,6 +45,7 @@ import { bridgeChannels } from '#contract/Bridge'
 import {
   ClipboardImage,
   ClipboardLink,
+  FilesTrashed,
   LiveControlsWindow,
   MainLogEntry,
   NoticeReplied,
@@ -56,6 +57,7 @@ import {
   SourceSignOut,
   SubtitleLockToggle,
   SubtitleWindow,
+  TrashFiles,
   TrayState,
   TrayToggle,
   UpdateInstall,
@@ -553,6 +555,40 @@ const startNovelPages = (core: CoreSupervisor) => {
   core.on('message', (message) => {
     if (isPageFetch(message)) {
       Effect.runFork(Effect.map(pages.fetch(message), (page) => core.postMessage(page, [])))
+    }
+  })
+}
+
+const isTrashFiles = Schema.is(TrashFiles)
+
+const trashFiles = ({ id, paths }: TrashFiles) =>
+  Effect.forEach(
+    paths,
+    (path) =>
+      Effect.tryPromise({
+        try: () => shell.trashItem(path),
+        catch: (error) => ({ path, error: String(error) }),
+      }),
+    { discard: true },
+  ).pipe(
+    Effect.match({
+      onSuccess: () => FilesTrashed.make({ id }),
+      onFailure: ({ path, error }) => {
+        log.warn('A file could not be moved to the Recycle Bin', {
+          feature: 'galleries',
+          path,
+          error,
+        })
+
+        return FilesTrashed.make({ id, stuck: path })
+      },
+    }),
+  )
+
+const startRecycleBin = (core: CoreSupervisor) => {
+  core.on('message', (message) => {
+    if (isTrashFiles(message)) {
+      Effect.runFork(Effect.map(trashFiles(message), (done) => core.postMessage(done, [])))
     }
   })
 }
@@ -1304,6 +1340,7 @@ const start = Effect.gen(function* () {
   startQuickTranslate(core)
   startSignIns(core)
   startNovelPages(core)
+  startRecycleBin(core)
 
   const updater = startUpdates(core)
 

@@ -9,17 +9,25 @@ import {
   WarningCircleIcon,
 } from '@phosphor-icons/react'
 import { cn } from 'cn'
-import { DateTime } from 'effect'
+import { DateTime, Exit } from 'effect'
 import { AsyncResult } from 'effect/reactivity'
 import { useState } from 'react'
 import type { GalleryPage as Page, GalleryVersion, OpenedGallery } from '#contract/Galleries'
 import { formatMoment } from '#lib/format'
+import { formErrorOf } from '#lib/forms'
 import { galleryFolderAtom, openGalleryAtom, viewerAtom } from '#lib/navigation'
 import { Button } from '#ui/button'
 import { GalleryMenu } from './components/GalleryMenu'
 import { Thumbnail } from './components/Thumbnail'
 import { VirtualGrid } from './components/VirtualGrid'
-import { galleryAtom, monthDay, nameOf, useFreshAtom } from './galleries'
+import {
+  deleteGalleryAtom,
+  galleriesKeys,
+  galleryAtom,
+  monthDay,
+  nameOf,
+  useFreshAtom,
+} from './galleries'
 
 const tagsShown = 8
 
@@ -158,7 +166,13 @@ const readLabel = (gallery: OpenedGallery, pages: number) => {
   return `${Math.round(((gallery.reading.page + 1) / Math.max(1, pages)) * 100)}%`
 }
 
-function Details({ gallery }: { readonly gallery: OpenedGallery }) {
+function Details({
+  gallery,
+  onDelete,
+}: {
+  readonly gallery: OpenedGallery
+  readonly onDelete: () => Promise<string | undefined>
+}) {
   const folder = useAtomValue(galleryFolderAtom)
   const setOpenGallery = useAtomSet(openGalleryAtom)
   const setViewer = useAtomSet(viewerAtom)
@@ -259,7 +273,7 @@ function Details({ gallery }: { readonly gallery: OpenedGallery }) {
             >
               <FolderOpenIcon />
             </Button>
-            <GalleryMenu gallery={gallery} />
+            <GalleryMenu gallery={gallery} onDelete={onDelete} />
           </div>
         </div>
       </div>
@@ -311,9 +325,30 @@ function Details({ gallery }: { readonly gallery: OpenedGallery }) {
 export function GalleryPage({ folder }: { readonly folder: string }) {
   const result = useFreshAtom(galleryAtom(folder))
   const setOpenGallery = useAtomSet(openGalleryAtom)
+  const remove = useAtomSet(deleteGalleryAtom, { mode: 'promiseExit' })
+  const [deleting, setDeleting] = useState(false)
+
+  // The gallery leaves the index before the answer arrives, so its page may be gone by then.
+  const deleteOpen = async () => {
+    setDeleting(true)
+
+    const exit = await remove({ payload: { folder }, reactivityKeys: galleriesKeys })
+
+    setDeleting(false)
+
+    if (Exit.isSuccess(exit)) {
+      setOpenGallery(undefined)
+    }
+
+    return formErrorOf(exit)?.message
+  }
 
   if (AsyncResult.isSuccess(result)) {
-    return <Details key={result.value.folder} gallery={result.value} />
+    return <Details key={result.value.folder} gallery={result.value} onDelete={deleteOpen} />
+  }
+
+  if (AsyncResult.isFailure(result) && deleting) {
+    return <p className="text-muted-foreground">Deleting {nameOf(folder)}…</p>
   }
 
   if (AsyncResult.isFailure(result)) {

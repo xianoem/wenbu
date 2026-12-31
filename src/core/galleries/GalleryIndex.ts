@@ -13,6 +13,9 @@ import {
 
 const pageExtensions = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.avif'])
 
+export const isPageFile = (path: Path.Path, name: string) =>
+  pageExtensions.has(path.extname(name).toLowerCase())
+
 const headerBytes = 64 * 1024
 
 /** SQLite takes about 32,000 values per statement. */
@@ -168,7 +171,7 @@ export const make = Effect.fnUntraced(function* (io: Semaphore.Semaphore) {
     createdMs: number | undefined,
   ) {
     const names = yield* gated(fs.readDirectory(folder))
-    const images = names.filter((name) => pageExtensions.has(path.extname(name).toLowerCase()))
+    const images = names.filter((name) => isPageFile(path, name))
     const others = names.filter((name) => !images.includes(name))
     const details = others.some((name) => name.toLowerCase() === detailsFile)
 

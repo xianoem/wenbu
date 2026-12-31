@@ -76,6 +76,7 @@ import { NovelsRpcLive } from './novels/Novels'
 import { NovelInsightStore } from './novels/NovelInsightStore'
 import { NovelStore } from './novels/NovelStore'
 import { PageFetcher } from './novels/PageFetcher'
+import { RecycleBin } from './platform/RecycleBin'
 import { PresetReferences } from './llm/PresetReferences'
 import { LunaHookHost } from './overlay/LunaHookHost'
 import { OverlayPreferences } from './overlay/OverlayPreferences'
@@ -479,7 +480,9 @@ const DownloadsLive = DownloadsRpcLive.pipe(
   ]),
 )
 
-const GalleriesLive = GalleriesRpcLive.pipe(Layer.provide(RootWatcher.live))
+const GalleriesLive = GalleriesRpcLive.pipe(
+  Layer.provide([RootWatcher.live, RecycleBin.live, MangaTranslation.layer]),
+)
 
 const DetailsLive = DetailsRpcLive.pipe(
   Layer.provide([

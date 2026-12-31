@@ -17,7 +17,9 @@ import { RpcTest } from 'effect/rpc'
 import { defaultDownloadSettings, DownloadSettings } from '#contract/Downloads'
 import { type EntryListing, GalleriesRpc, type ListEntries } from '#contract/Galleries'
 import { encodeDetails } from '../downloads/GalleryFiles'
+import { type FolderTranslator, MangaTranslation } from '../manga/MangaTranslation'
 import * as Database from '../platform/Database'
+import { RecycleBin, RecycleBinError } from '../platform/RecycleBin'
 import * as SettingsStore from '../platform/SettingsStore'
 import { GalleriesRpcLive } from './Galleries'
 import { RootWatcher } from './RootWatcher'
@@ -93,8 +95,38 @@ const setup = Effect.fn(function* (watcher?: Layer.Layer<RootWatcher>) {
   yield* pages(path.join(downloads, 'Series', 'Vol 2'), ['1.png'])
   yield* fs.makeDirectory(path.join(downloads, 'Empty', 'Nothing'), { recursive: true })
 
+  const trashed: Array<string> = []
+  const locked = new Set<string>()
+  const busy = new Set<string>()
+
+  const recycleBin = Layer.succeed(RecycleBin)({
+    trash: (paths) =>
+      Effect.forEach(
+        paths,
+        Effect.fnUntraced(function* (file) {
+          if (locked.has(file)) {
+            return yield* new RecycleBinError({ stuck: file })
+          }
+
+          yield* Effect.orDie(fs.remove(file, { recursive: true }))
+          trashed.push(file)
+        }),
+        { discard: true },
+      ),
+  })
+
+  const translator: FolderTranslator = {
+    ready: Effect.succeed(true),
+    translate: () => Effect.void,
+    busy: (gallery) => Effect.sync(() => busy.has(gallery)),
+  }
+
+  const manga = Layer.effectDiscard(
+    Effect.flatMap(MangaTranslation, (service) => service.register(translator)),
+  ).pipe(Layer.provideMerge(MangaTranslation.layer))
+
   const layer = GalleriesRpcLive.pipe(
-    Layer.provide([watcher ?? RootWatcher.live, Layer.succeedContext(storage)]),
+    Layer.provide([watcher ?? RootWatcher.live, Layer.succeedContext(storage), recycleBin, manga]),
   )
 
   const client = yield* RpcTest.makeClient(GalleriesRpc).pipe(
@@ -113,7 +145,21 @@ const setup = Effect.fn(function* (watcher?: Layer.Layer<RootWatcher>) {
 
   const indexed = listUntil(everything, (listing) => listing.entries.length === 2)
 
-  return { client, fs, path, temp, downloads, summer, pages, listUntil, titles, indexed }
+  return {
+    client,
+    fs,
+    path,
+    temp,
+    downloads,
+    summer,
+    pages,
+    listUntil,
+    titles,
+    indexed,
+    trashed,
+    locked,
+    busy,
+  }
 })
 
 const run = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem | Path.Path | Scope.Scope>) =>
@@ -351,6 +397,127 @@ describe('Galleries', () => {
 
         assert.deepStrictEqual(titles(top), ['Quiet', 'Series'])
         assert.deepStrictEqual(yield* client.continueReadingGalleries(), [])
+      }),
+    ),
+  )
+
+  const reading = {
+    page: 1,
+    version: 'translated',
+    direction: 'rtl',
+    shiftSpread: false,
+    layout: 'single',
+  } as const
+
+  it.live('moves a gallery to the Recycle Bin with everything Wenbu made for it', () =>
+    run(
+      Effect.gen(function* () {
+        const { client, fs, path, summer, pages, indexed, trashed, titles } = yield* setup()
+
+        yield* pages(path.join(summer, 'editor-output'), ['1.png'])
+        yield* fs.writeFileString(path.join(summer, 'Thumbs.db'), '')
+        yield* indexed
+        yield* client.saveGalleryReading({ folder: summer, ...reading })
+        yield* client.deleteGallery({ folder: summer })
+
+        assert.deepStrictEqual(trashed, [summer])
+        assert.deepStrictEqual(titles(yield* client.listGalleryEntries(everything)), ['Series'])
+        assert.deepStrictEqual(yield* client.continueReadingGalleries(), [])
+
+        const gone = yield* Effect.flip(client.openGallery({ folder: summer }))
+
+        assert.strictEqual(gone.reason, 'not-found')
+      }),
+    ),
+  )
+
+  it.live('leaves the chapters and other files of a folder alone', () =>
+    run(
+      Effect.gen(function* () {
+        const { client, fs, path, summer, pages, trashed, listUntil } = yield* setup()
+        const chapter = path.join(summer, 'Chapter 2')
+
+        yield* pages(chapter, ['1.png'])
+        yield* pages(path.join(summer, 'translated', 'Chapter 2'), ['1.png'])
+        yield* fs.writeFileString(path.join(summer, 'notes.txt'), 'mine')
+        yield* listUntil({ ...everything, filter: 'unread' }, (all) => all.entries.length === 4)
+        yield* client.deleteGallery({ folder: summer })
+
+        assert.sameMembers(trashed, [
+          path.join(summer, '1.png'),
+          path.join(summer, '2.png'),
+          path.join(summer, '10.png'),
+          path.join(summer, 'info.json'),
+          path.join(summer, 'translated', '1.png'),
+        ])
+
+        assert.isTrue(yield* fs.exists(path.join(chapter, '1.png')))
+        assert.isTrue(yield* fs.exists(path.join(summer, 'translated', 'Chapter 2', '1.png')))
+        assert.strictEqual(yield* fs.readFileString(path.join(summer, 'notes.txt')), 'mine')
+
+        const left = yield* client.listGalleryEntries({ ...everything, filter: 'unread' })
+
+        assert.sameMembers(
+          left.entries.map((entry) => entry.title),
+          ['Chapter 2', 'Vol 1', 'Vol 2'],
+        )
+      }),
+    ),
+  )
+
+  it.live('never moves a Gallery Root itself', () =>
+    run(
+      Effect.gen(function* () {
+        const { client, fs, path, temp, pages, trashed, listUntil } = yield* setup()
+        const single = path.join(temp, 'Single')
+
+        yield* pages(single, ['1.png'])
+        yield* client.addGalleryRoot({ path: single })
+        yield* listUntil({ ...everything, filter: 'unread' }, (all) => all.entries.length === 4)
+        yield* client.deleteGallery({ folder: single })
+
+        assert.deepStrictEqual(trashed, [path.join(single, '1.png')])
+        assert.isTrue(yield* fs.exists(single))
+      }),
+    ),
+  )
+
+  it.live('keeps a gallery that is being translated', () =>
+    run(
+      Effect.gen(function* () {
+        const { client, summer, indexed, busy, trashed } = yield* setup()
+
+        yield* indexed
+        busy.add(summer)
+
+        const refused = yield* Effect.flip(client.deleteGallery({ folder: summer }))
+
+        assert.strictEqual(refused.reason, 'conflict')
+        assert.deepStrictEqual(trashed, [])
+      }),
+    ),
+  )
+
+  it.live('says which file could not be moved, and keeps the gallery', () =>
+    run(
+      Effect.gen(function* () {
+        const { client, summer, indexed, locked, titles } = yield* setup()
+
+        yield* indexed
+        yield* client.saveGalleryReading({ folder: summer, ...reading })
+        locked.add(summer)
+
+        const refused = yield* Effect.flip(client.deleteGallery({ folder: summer }))
+
+        assert.strictEqual(refused.reason, 'failed')
+        assert.include(refused.message, 'Summer')
+
+        assert.deepStrictEqual(titles(yield* client.listGalleryEntries(everything)), [
+          'Series',
+          'Summer Festival',
+        ])
+
+        assert.lengthOf(yield* client.continueReadingGalleries(), 1)
       }),
     ),
   )

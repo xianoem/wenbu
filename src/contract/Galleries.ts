@@ -143,7 +143,7 @@ export const IndexChange = Schema.Struct({
 export type IndexChange = typeof IndexChange.Type
 
 export class GalleriesError extends Schema.TaggedError<GalleriesError>()('GalleriesError', {
-  reason: Schema.Literals(['not-found', 'invalid', 'conflict']),
+  reason: Schema.Literals(['not-found', 'invalid', 'conflict', 'failed']),
   message: Schema.String,
 }) {}
 
@@ -159,6 +159,7 @@ export class GalleriesRpc extends RpcGroup.make(
     payload: { ...ByFolder, ...readingFields },
     error: GalleriesError,
   }),
+  Rpc.make('deleteGallery', { payload: ByFolder, error: GalleriesError }),
   Rpc.make('galleryRoots', { success: Schema.Array(GalleryRoot) }),
   Rpc.make('addGalleryRoot', { payload: ByPath, success: GalleryRoot, error: GalleriesError }),
   Rpc.make('removeGalleryRoot', { payload: ByPath, error: GalleriesError }),

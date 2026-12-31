@@ -1,5 +1,5 @@
 import { useAtomValue } from '@effect/atom-react'
-import { DotsThreeIcon, TranslateIcon } from '@phosphor-icons/react'
+import { DotsThreeIcon, TranslateIcon, TrashIcon } from '@phosphor-icons/react'
 import { AsyncResult } from 'effect/reactivity'
 import { useState } from 'react'
 import type { OpenedGallery } from '#contract/Galleries'
@@ -8,9 +8,11 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '#ui/dropdown-menu'
 import { mangaQueueAtom, mangaRunsAtom } from '../../manga/manga'
+import { DeleteGalleryDialog } from './DeleteGalleryDialog'
 import { RetranslateDialog } from './RetranslateDialog'
 
 const useInQueue = (folder: string) => {
@@ -25,9 +27,16 @@ const useInQueue = (folder: string) => {
   )
 }
 
-export function GalleryMenu({ gallery }: { readonly gallery: OpenedGallery }) {
-  const [asking, setAsking] = useState(false)
+export function GalleryMenu({
+  gallery,
+  onDelete,
+}: {
+  readonly gallery: OpenedGallery
+  readonly onDelete: () => Promise<string | undefined>
+}) {
+  const [asking, setAsking] = useState<'retranslate' | 'delete' | undefined>(undefined)
   const inQueue = useInQueue(gallery.folder)
+  const close = () => setAsking(undefined)
 
   return (
     <>
@@ -47,14 +56,22 @@ export function GalleryMenu({ gallery }: { readonly gallery: OpenedGallery }) {
         <DropdownMenuContent align="start" className="min-w-48">
           <DropdownMenuItem
             disabled={inQueue || gallery.original.length === 0}
-            onClick={() => setAsking(true)}
+            onClick={() => setAsking('retranslate')}
           >
             <TranslateIcon />
             {inQueue ? 'In the manga queue' : 'Retranslate'}
           </DropdownMenuItem>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem variant="destructive" onClick={() => setAsking('delete')}>
+            <TrashIcon />
+            Delete gallery
+          </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
-      {asking ? <RetranslateDialog gallery={gallery} onClose={() => setAsking(false)} /> : null}
+      {asking === 'retranslate' ? <RetranslateDialog gallery={gallery} onClose={close} /> : null}
+      {asking === 'delete' ? (
+        <DeleteGalleryDialog gallery={gallery} onDelete={onDelete} onClose={close} />
+      ) : null}
     </>
   )
 }

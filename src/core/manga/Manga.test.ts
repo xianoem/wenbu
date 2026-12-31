@@ -251,6 +251,7 @@ const setup = Effect.fn(function* (
     withPreset,
     references: Context.get(context, PresetReferences),
     background: Context.get(context, Background),
+    mangaTranslation: Context.get(context, MangaTranslation),
     store: Context.get(context, KeyValueStore.KeyValueStore),
   }
 })
@@ -951,6 +952,22 @@ describe('recentPages', () => {
       expect(yield* Effect.flip(client.retranslateMangaFolder({ folder }))).toMatchObject({
         reason: 'conflict',
       })
+    }),
+  )
+
+  test(
+    'knows which galleries the queue holds',
+    Effect.gen(function* () {
+      const path = yield* Path.Path
+
+      const { galleries, mangaTranslation, root } = yield* setup({ queued: ['series'] })
+      const translator = Option.getOrThrow(yield* mangaTranslation.translator)
+      const series = galleries['series'] ?? ''
+
+      expect(yield* translator.busy(series)).toBe(true)
+      expect(yield* translator.busy(path.join(series, 'Chapter 1'))).toBe(true)
+      expect(yield* translator.busy(path.join(root, 'series 2'))).toBe(false)
+      expect(yield* translator.busy(root)).toBe(false)
     }),
   )
 })

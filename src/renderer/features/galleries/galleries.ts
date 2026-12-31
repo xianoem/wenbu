@@ -25,6 +25,8 @@ export const removeRootAtom = Core.mutation('removeGalleryRoot')
 
 export const saveReadingAtom = Core.mutation('saveGalleryReading')
 
+export const deleteGalleryAtom = Core.mutation('deleteGallery')
+
 export const indexChangesAtom = Core.runtime.atom(
   Stream.unwrap(
     Effect.gen(function* () {

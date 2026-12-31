@@ -106,6 +106,22 @@ export const PageFetched = Schema.TaggedStruct('PageFetched', {
 
 export type PageFetched = typeof PageFetched.Type
 
+/** Only main can reach the Recycle Bin. */
+export const TrashFiles = Schema.TaggedStruct('TrashFiles', {
+  id: Schema.String,
+  paths: Schema.Array(Schema.String),
+})
+
+export type TrashFiles = typeof TrashFiles.Type
+
+export const FilesTrashed = Schema.TaggedStruct('FilesTrashed', {
+  id: Schema.String,
+  /** The first file that could not be moved; the ones after it were left alone. */
+  stuck: Schema.optional(Schema.String),
+})
+
+export type FilesTrashed = typeof FilesTrashed.Type
+
 export const MainLogEntry = Schema.TaggedStruct('MainLogEntry', { entry: LogEntry })
 
 export type MainLogEntry = typeof MainLogEntry.Type

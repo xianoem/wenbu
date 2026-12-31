@@ -31,9 +31,12 @@ import {
 } from '#contract/Galleries'
 import { defaultMangaSettings, MangaSettings } from '#contract/Manga'
 import { mangaSettingsKey } from '../manga/Manga'
+import { MangaTranslation } from '../manga/MangaTranslation'
+import { RecycleBin } from '../platform/RecycleBin'
 import * as SettingsStore from '../platform/SettingsStore'
 import * as GalleryIndex from './GalleryIndex'
 import { naturally } from './GalleryTree'
+import { ownFiles } from './OwnFiles'
 import { RootWatcher } from './RootWatcher'
 
 const diskReads = 8
@@ -201,7 +204,10 @@ export const GalleriesRpcLive = GalleriesRpc.toLayer(
     const sql = yield* SqlClient.SqlClient
     const fs = yield* FileSystem.FileSystem
     const path = yield* Path.Path
+    const files = yield* Effect.context<FileSystem.FileSystem | Path.Path>()
     const watcher = yield* RootWatcher
+    const mangaTranslation = yield* MangaTranslation
+    const recycleBin = yield* RecycleBin
     const keyValues = yield* KeyValueStore.KeyValueStore
     const index = yield* GalleryIndex.make(yield* Semaphore.make(diskReads))
 
@@ -528,6 +534,62 @@ export const GalleriesRpcLive = GalleriesRpc.toLayer(
       )
     })
 
+    const isBusy = Effect.fnUntraced(function* (gallery: string) {
+      const translator = yield* mangaTranslation.translator
+
+      return Option.isSome(translator) && (yield* translator.value.busy(gallery))
+    })
+
+    const cannotMove = (file: string) =>
+      new GalleriesError({
+        reason: 'failed',
+        message: `${path.basename(file)} could not be moved to the Recycle Bin. Close the programs that use it and try again.`,
+      })
+
+    const deleteGallery = Effect.fn('Galleries.deleteGallery')(function* ({ folder }: ByFolder) {
+      const { folder: gallery } = yield* galleryRow(folder)
+      const roots = (yield* currentRoots).map((root) => root.path)
+
+      if (yield* isBusy(gallery)) {
+        return yield* new GalleriesError({
+          reason: 'conflict',
+          message:
+            'This gallery is being translated or waits in the manga queue. Cancel it on the Manga page first.',
+        })
+      }
+
+      const translated = yield* translationFolder
+
+      const own = yield* ownFiles(gallery, {
+        translationFolder: translated,
+        isRoot: roots.some((root) => root.toLowerCase() === gallery.toLowerCase()),
+      }).pipe(
+        Effect.provideContext(files),
+        Effect.mapError(() => cannotMove(gallery)),
+      )
+
+      const dirty = new Set(
+        [gallery, path.dirname(gallery), path.join(gallery, translated)].map((changed) =>
+          changed.toLowerCase(),
+        ),
+      )
+
+      yield* recycleBin.trash(own).pipe(
+        Effect.catchTag('RecycleBinError', ({ stuck }) => Effect.fail(cannotMove(stuck))),
+        Effect.ensuring(
+          Effect.forEach(
+            roots.filter((root) => GalleryIndex.overlaps(root, gallery, path.sep)),
+            (root) => check(root, dirty),
+            { discard: true },
+          ),
+        ),
+      )
+
+      yield* Effect.logInfo('Gallery moved to the Recycle Bin').pipe(
+        Effect.annotateLogs({ gallery, whole: own.length === 1 && own[0] === gallery }),
+      )
+    })
+
     const addRoot = Effect.fn('Galleries.addRoot')(function* ({ path: wanted }: ByPath) {
       const root = normalized(wanted)
 
@@ -588,6 +650,7 @@ export const GalleriesRpcLive = GalleriesRpc.toLayer(
       continueReadingGalleries: continueReading,
       openGallery,
       saveGalleryReading: saveReading,
+      deleteGallery,
       galleryRoots: Effect.fn('Galleries.roots')(function* () {
         yield* reconcile
 
