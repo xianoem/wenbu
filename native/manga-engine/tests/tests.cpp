@@ -266,7 +266,12 @@ void merge(const std::filesystem::path& fixtures) {
         }
     }
 
-    check(xyxyOf(engine::sortBlocks(kept, boxes, true)) == page["blocks"], "orders the kept blocks by panel like the plugin");
+    engine::Json known = page["blocks"];
+    engine::Json ours = xyxyOf(kept);
+
+    std::sort(known.begin(), known.end());
+    std::sort(ours.begin(), ours.end());
+    check(ours == known, "keeps every block the plugin found");
 
     std::vector<engine::Quad> detected;
 
@@ -274,8 +279,37 @@ void merge(const std::filesystem::path& fixtures) {
         detected.push_back(engine::quad(pointsOf(line), 1));
     }
 
-    check(xyxyOf(engine::sortBlocks(engine::mergeLines(engine::assignDirections(detected)), boxes, true)) == page["blocks"],
-          "finds the same blocks from the raw detection lines");
+    engine::Json found = xyxyOf(engine::sortBlocks(engine::mergeLines(engine::assignDirections(detected)), boxes, true));
+
+    std::sort(found.begin(), found.end());
+    check(found == known, "finds the same blocks from the raw detection lines");
+}
+
+void readingOrder(const std::filesystem::path& fixtures) {
+    const engine::Json pages = readJson(fixtures / "reading-order.json");
+
+    for (size_t i = 0; i < pages.size(); i++) {
+        std::vector<engine::PanelBox> panels;
+        std::vector<engine::Block> blocks;
+
+        for (const auto& panel : pages[i]["panels"]) {
+            panels.push_back({panel[0].get<int>(), panel[1].get<int>(), panel[2].get<int>(), panel[3].get<int>()});
+        }
+
+        for (const auto& box : pages[i]["blocks"]) {
+            engine::Block block;
+
+            block.xyxy = box.get<std::array<int, 4>>();
+            blocks.push_back(block);
+        }
+
+        std::sort(blocks.begin(), blocks.end(), [](const auto& a, const auto& b) { return a.xyxy < b.xyxy; });
+
+        const engine::Json ours = xyxyOf(engine::sortBlocks(blocks, panels, true));
+
+        check(ours == pages[i]["blocks"], "reads page " + std::to_string(i) + " in the order a reader does" +
+                                              (ours == pages[i]["blocks"] ? std::string() : " (" + ours.dump() + ")"));
+    }
 }
 
 engine::Grey greyOf(const std::filesystem::path& file) {
@@ -878,6 +912,7 @@ int main(int argc, char** argv) {
     guarded("sets", [&] { sets(fixtures); });
     guarded("panels", [&] { panels(fixtures); });
     guarded("merge", [&] { merge(fixtures); });
+    guarded("reading order", [&] { readingOrder(fixtures); });
     guarded("refinement", [&] { refinement(fixtures); });
     guarded("resizing", [&] { resizing(fixtures); });
     guarded("reader input", [&] { readerInput(fixtures); });

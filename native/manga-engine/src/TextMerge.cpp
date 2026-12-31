@@ -650,6 +650,70 @@ std::vector<Block> simpleSort(const std::vector<Block>& blocks, bool rtl) {
     return sorted;
 }
 
+struct Gap {
+    double size = 0;
+    double middle = 0;
+};
+
+// The widest stretch along one axis (0 across, 1 down) that no block covers.
+Gap widestGap(const std::vector<Block>& blocks, size_t axis) {
+    std::vector<std::pair<int, int>> spans;
+
+    for (const Block& block : blocks) {
+        spans.emplace_back(block.xyxy[axis], block.xyxy[axis + 2]);
+    }
+
+    std::sort(spans.begin(), spans.end());
+
+    Gap widest;
+    int end = spans.front().second;
+
+    for (const auto& [from, to] : spans) {
+        if (from - end > widest.size) {
+            widest = {static_cast<double>(from - end), (from + end) / 2.0};
+        }
+
+        end = std::max(end, to);
+    }
+
+    return widest;
+}
+
+// A panel read by cutting it at its gaps: rows first when they stand `rowGap` apart, as the panels Kumiko
+// takes for one do, and otherwise wherever the blocks are furthest apart.
+std::vector<Block> readingOrder(const std::vector<Block>& blocks, double rowGap, bool rtl) {
+    if (blocks.size() < 2) {
+        return blocks;
+    }
+
+    const Gap across = widestGap(blocks, 0);
+    const Gap down = widestGap(blocks, 1);
+
+    if (across.size == 0 && down.size == 0) {
+        return simpleSort(blocks, rtl);
+    }
+
+    const bool rows = down.size >= rowGap || down.size > across.size;
+    std::vector<Block> first;
+    std::vector<Block> second;
+
+    for (const Block& block : blocks) {
+        const bool before = rows ? centerOf(block).y < down.middle : (centerOf(block).x > across.middle) == rtl;
+
+        (before ? first : second).push_back(block);
+    }
+
+    std::vector<Block> ordered = readingOrder(first, rowGap, rtl);
+    const std::vector<Block> rest = readingOrder(second, rowGap, rtl);
+
+    ordered.insert(ordered.end(), rest.begin(), rest.end());
+
+    return ordered;
+}
+
+// Of the page's height.
+constexpr double rowGapShare = 0.08;
+
 }
 
 float fontSizeOf(const Quad& line) {
@@ -814,18 +878,12 @@ std::vector<Block> mergeLines(const std::vector<Line>& lines) {
 
 std::vector<Block> sortBlocks(const std::vector<Block>& blocks, const std::vector<PanelBox>& panels, bool rtl) {
     std::vector<std::array<int, 4>> boxes;
+    int bottom = 0;
 
     for (const PanelBox& panel : panels) {
         boxes.push_back({panel.x, panel.y, panel.x + panel.width, panel.y + panel.height});
+        bottom = std::max(bottom, panel.y + panel.height);
     }
-
-    std::stable_sort(boxes.begin(), boxes.end(), [rtl](const auto& a, const auto& b) {
-        if (a[1] != b[1]) {
-            return a[1] < b[1];
-        }
-
-        return rtl ? b[0] < a[0] : a[0] < b[0];
-    });
 
     const auto indexOf = [&](const Block& block) {
         const cv::Point2d c = centerOf(block);
@@ -865,9 +923,10 @@ std::vector<Block> sortBlocks(const std::vector<Block>& blocks, const std::vecto
     std::vector<Block> sorted;
 
     for (const auto& [index, group] : grouped) {
-        const std::vector<Block> ordered = simpleSort(group, rtl);
-
-        sorted.insert(sorted.end(), ordered.begin(), ordered.end());
+        for (Block& block : readingOrder(group, bottom * rowGapShare, rtl)) {
+            block.panel = index;
+            sorted.push_back(std::move(block));
+        }
     }
 
     return sorted;

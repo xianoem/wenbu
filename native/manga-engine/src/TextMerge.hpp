@@ -22,6 +22,8 @@ struct Block {
     double angle = 0;
     std::array<int, 4> xyxy{};
     bool vertical = false;
+    // Which of the page's panels it is in, once sorted.
+    int panel = -1;
 };
 
 // TextBlock's font size of one line: the shorter of its two middle lines, in float32.
@@ -33,7 +35,7 @@ std::vector<Line> assignDirections(const std::vector<Quad>& lines);
 // merge_bboxes_text_region and textline_merge.dispatch: blocks of lines, each in reading order.
 std::vector<Block> mergeLines(const std::vector<Line>& lines);
 
-// sort_regions: by panel, then within each panel.
+// By panel, in the order findPanels gives them, then within each panel.
 std::vector<Block> sortBlocks(const std::vector<Block>& blocks, const std::vector<PanelBox>& panels, bool rtl);
 
 }
