@@ -73,6 +73,8 @@ const setup = Effect.fn(function* (
     silentWorker?: boolean
     /** Uses the engine that reads the whole folder before it needs a translation. */
     readsAhead?: boolean
+    /** Makes the worker write the pages it finishes. */
+    savesPages?: boolean
     /** Galleries the queue still holds from the last time Wenbu ran. */
     queued?: ReadonlyArray<string>
   } = {},
@@ -170,6 +172,7 @@ const setup = Effect.fn(function* (
         ...warmEnv,
         ...(options.silentWorker === true ? { FAKE_SILENT: '1' } : {}),
         ...(options.readsAhead === true ? { FAKE_READS_AHEAD: '1' } : {}),
+        ...(options.savesPages === true ? { FAKE_SAVES: '1' } : {}),
       },
       warm: options.warmUntil !== undefined,
     }),
@@ -817,5 +820,137 @@ describe('recentPages', () => {
         'EN',
       )
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  )
+
+  // File times are real, so these tests need the real clock.
+  const liveTest = <E>(
+    name: string,
+    body: Effect.Effect<void, E, NodeServices.NodeServices | Scope.Scope>,
+  ) => it.live(name, () => body.pipe(Effect.scoped, Effect.provide(NodeServices.layer)), 20_000)
+
+  const translatedBefore = Effect.fnUntraced(function* (
+    folder: string,
+    names: ReadonlyArray<string>,
+  ) {
+    const fs = yield* FileSystem.FileSystem
+    const path = yield* Path.Path
+    const translated = path.join(folder, 'translated')
+
+    yield* fs.makeDirectory(translated, { recursive: true })
+
+    for (const name of names) {
+      yield* fs.writeFileString(path.join(translated, name), 'old')
+      yield* fs.utimes(path.join(translated, name), 1_700_000_000, 1_700_000_000)
+    }
+
+    const saved = Effect.gen(function* () {
+      const found = (yield* fs.readDirectory(translated)).toSorted()
+
+      return yield* Effect.forEach(found, (name) =>
+        Effect.map(fs.readFileString(path.join(translated, name)), (text) => `${name} ${text}`),
+      )
+    })
+
+    return { saved }
+  })
+
+  liveTest(
+    'retranslates a whole gallery without its chapter folders, even when runs skip',
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const { client, folder, withPreset, finishedRuns } = yield* setup({ savesPages: true })
+      const { saved } = yield* translatedBefore(folder, ['1.jpg', '2.jpg', '3.jpg'])
+
+      yield* fs.makeDirectory(path.join(folder, 'Extra'))
+      yield* fs.writeFileString(path.join(folder, 'Extra', '1.jpg'), '')
+      yield* withPreset({ existingPages: 'skip' })
+      yield* client.retranslateMangaFolder({ folder })
+
+      expect((yield* finishedRuns(1))[0]).toMatchObject({
+        status: 'translated',
+        folder,
+        outputFolder: path.join(folder, 'translated'),
+        pages: { total: 3, done: 3, skipped: 0 },
+      })
+
+      expect(yield* saved).toEqual(['1.jpg new', '2.jpg new', '3.jpg new'])
+      expect(yield* fs.exists(path.join(folder, 'Extra', 'translated'))).toBe(false)
+    }),
+  )
+
+  liveTest(
+    'keeps the old translation of a page that fails, and retries only that page',
+    Effect.gen(function* () {
+      let broken = true
+
+      const { client, folder, withPreset, finishedRuns } = yield* setup({
+        savesPages: true,
+        reply: (request) =>
+          broken && request.prompt.includes('PAGE 2') && !request.prompt.includes('PAGE 3')
+            ? 'Sorry, I cannot.'
+            : linesReply(request.prompt),
+      })
+
+      const { saved } = yield* translatedBefore(folder, ['1.jpg', '2.jpg', '3.jpg'])
+
+      yield* withPreset({ existingPages: 'skip', retryAttempts: 1 })
+      yield* client.retranslateMangaFolder({ folder })
+
+      const [run] = yield* finishedRuns(1)
+
+      expect(run).toMatchObject({ status: 'partial', pages: { done: 2, failed: 1 } })
+      expect(yield* saved).toEqual(['1.jpg new', '2.jpg old', '3.jpg new'])
+
+      broken = false
+      yield* client.retryMangaRun({ runId: run?.id ?? '' })
+
+      expect((yield* finishedRuns(2))[0]).toMatchObject({
+        status: 'translated',
+        pages: { total: 3, done: 1, skipped: 2 },
+      })
+
+      expect(yield* saved).toEqual(['1.jpg new', '2.jpg new', '3.jpg new'])
+    }),
+  )
+
+  liveTest(
+    'replaces translations saved in another format',
+    Effect.gen(function* () {
+      const { client, folder, withPreset, finishedRuns } = yield* setup({ savesPages: true })
+      const { saved } = yield* translatedBefore(folder, ['1.jpg', '2.webp', '9.jpg'])
+
+      yield* withPreset({ outputFormat: 'png' })
+      yield* client.retranslateMangaFolder({ folder })
+      yield* finishedRuns(1)
+
+      expect(yield* saved).toEqual(['1.png new', '2.png new', '3.png new', '9.jpg old'])
+    }),
+  )
+
+  test(
+    'refuses to retranslate a gallery without original pages, or one already waiting',
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const { client, folder, root, withPreset } = yield* setup()
+      const empty = path.join(root, 'empty')
+
+      yield* fs.makeDirectory(path.join(empty, 'translated'), { recursive: true })
+      yield* fs.writeFileString(path.join(empty, 'translated', '1.jpg'), 'old')
+      yield* withPreset()
+      yield* client.holdMangaQueue({ held: true })
+
+      expect(yield* Effect.flip(client.retranslateMangaFolder({ folder: empty }))).toMatchObject({
+        reason: 'invalid',
+      })
+
+      yield* client.addMangaFolders({ folders: [folder, path.join(root, 'empty')] })
+      yield* client.holdMangaQueue({ held: true })
+
+      expect(yield* Effect.flip(client.retranslateMangaFolder({ folder }))).toMatchObject({
+        reason: 'conflict',
+      })
+    }),
   )
 })

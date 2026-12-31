@@ -99,6 +99,11 @@ export const QueuedFolder = Schema.Struct({
   cover: Schema.optional(Schema.String),
   /** Set for a retry: only these pages and ones without a translation are translated. */
   retryPages: Schema.optional(Schema.Array(Schema.String)),
+  /**
+   * Set for a gallery to translate again: its own pages translated before this moment are
+   * translated once more, and those in its subfolders are left alone.
+   */
+  redoBefore: Schema.optional(Schema.String),
 })
 
 export type QueuedFolder = typeof QueuedFolder.Type
@@ -173,6 +178,8 @@ export class MangaRun extends Schema.Class<MangaRun>('MangaRun')({
   cover: Schema.optional(Schema.String),
   status: MangaRunStatus,
   startedAt: Schema.String,
+  /** Set when the gallery is translated again, so that a retry goes on with its older pages. */
+  redoBefore: Schema.optional(Schema.String),
   finishedAt: Schema.optional(Schema.String),
   presetName: Schema.String,
   targetLanguage: MangaLanguage,
@@ -239,6 +246,7 @@ export class MangaRpc extends RpcGroup.make(
     success: Schema.Array(RefusedFolder),
     error: MangaError,
   }),
+  Rpc.make('retranslateMangaFolder', { payload: { folder: Schema.String }, error: MangaError }),
   Rpc.make('retryMangaRun', { payload: ByRun, error: MangaError }),
   Rpc.make('moveQueuedFolder', { payload: { ...ByQueued, to: Schema.Int } }),
   Rpc.make('removeQueuedFolder', { payload: ByQueued }),

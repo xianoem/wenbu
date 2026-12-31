@@ -1,4 +1,4 @@
-import { Effect, FileSystem, Option, Path } from 'effect'
+import { DateTime, Effect, FileSystem, Option, Path } from 'effect'
 import { MangaError, type MangaSettings } from '#contract/Manga'
 
 export interface MangaPage {
@@ -8,6 +8,8 @@ export interface MangaPage {
   readonly translated: boolean
   /** Its translation where Wenbu 0.8 kept it: in one folder for all chapters. */
   readonly earlier?: string
+  /** Its translations in other formats, which go once the new one is saved. */
+  readonly replaces?: ReadonlyArray<string>
 }
 
 const pageExtensions = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp'])
@@ -76,6 +78,7 @@ export const firstPage = Effect.fnUntraced(function* (folder: string, outputFold
 export const listPages = Effect.fn('MangaPages.listPages')(function* (
   folder: string,
   settings: Pick<MangaSettings, 'outputFolderName' | 'outputFormat'>,
+  { subfolders }: { readonly subfolders: boolean } = { subfolders: true },
 ) {
   const fs = yield* FileSystem.FileSystem
   const path = yield* Path.Path
@@ -94,7 +97,7 @@ export const listPages = Effect.fn('MangaPages.listPages')(function* (
   }
 
   const entries = yield* fs
-    .readDirectory(folder, { recursive: true })
+    .readDirectory(folder, { recursive: subfolders })
     .pipe(
       Effect.mapError(
         () => new MangaError({ reason: 'failed', message: 'The folder could not be read.' }),
@@ -133,4 +136,30 @@ export const listPages = Effect.fn('MangaPages.listPages')(function* (
   const outputs = [...new Set(pages.map((page) => path.dirname(page.output)))]
 
   return { outputFolder: sharedOutput(outputs, folder, outputFolder), pages }
+})
+
+/** The pages that have no translation from `moment` or later, and what each new one replaces. */
+export const pagesFrom = Effect.fnUntraced(function* (
+  pages: ReadonlyArray<MangaPage>,
+  moment: string,
+) {
+  const fs = yield* FileSystem.FileSystem
+  const path = yield* Path.Path
+  const start = DateTime.toEpochMillis(DateTime.makeUnsafe(moment))
+  const outputs = new Set(pages.map((page) => page.output.toLowerCase()))
+
+  const isNew = (page: MangaPage) =>
+    fs.stat(page.output).pipe(
+      Effect.map(({ mtime }) => Option.exists(mtime, (saved) => saved.getTime() >= start)),
+      Effect.orElseSucceed(() => false),
+    )
+
+  const replacedBy = ({ output }: MangaPage) =>
+    [...pageExtensions]
+      .map((extension) => `${output.slice(0, -path.extname(output).length)}${extension}`)
+      .filter((file) => !outputs.has(file.toLowerCase()))
+
+  const old = yield* Effect.filter(pages, (page) => Effect.map(isNew(page), (done) => !done))
+
+  return old.map((page): MangaPage => ({ ...page, replaces: replacedBy(page) }))
 })

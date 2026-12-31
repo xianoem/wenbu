@@ -5,6 +5,7 @@
 // FAKE_WARM_FILE and answered as done; with FAKE_WARM_RELEASE it reports one of three shapes done and
 // reports the second and finishes only once that file exists. With FAKE_SILENT it never gets ready.
 // With FAKE_READS_AHEAD it reads every page before it waits for a translation, and doubts page 2.
+// With FAKE_SAVES it writes the pages it finishes.
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -29,6 +30,11 @@ const finishPage = (run, page, output, reply) => {
   if (reply.error) {
     send({ event: 'page-failed', run, page, message: reply.error })
   } else {
+    if (process.env.FAKE_SAVES !== undefined) {
+      mkdirSync(dirname(output), { recursive: true })
+      writeFileSync(output, 'new')
+    }
+
     send({ event: 'page-done', run, page, output, regions: reply.translations.length })
   }
 }

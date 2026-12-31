@@ -16,6 +16,7 @@ import type { GalleryPage as Page, GalleryVersion, OpenedGallery } from '#contra
 import { formatMoment } from '#lib/format'
 import { galleryFolderAtom, openGalleryAtom, viewerAtom } from '#lib/navigation'
 import { Button } from '#ui/button'
+import { GalleryMenu } from './components/GalleryMenu'
 import { Thumbnail } from './components/Thumbnail'
 import { VirtualGrid } from './components/VirtualGrid'
 import { galleryAtom, monthDay, nameOf, useFreshAtom } from './galleries'
@@ -258,6 +259,7 @@ function Details({ gallery }: { readonly gallery: OpenedGallery }) {
             >
               <FolderOpenIcon />
             </Button>
+            <GalleryMenu gallery={gallery} />
           </div>
         </div>
       </div>

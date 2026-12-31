@@ -11,6 +11,8 @@ export const saveMangaSettingsAtom = Core.mutation('saveMangaSettings')
 
 export const addMangaFoldersAtom = Core.mutation('addMangaFolders')
 
+export const retranslateMangaFolderAtom = Core.mutation('retranslateMangaFolder')
+
 export const retryMangaRunAtom = Core.mutation('retryMangaRun')
 
 export const moveQueuedFolderAtom = Core.mutation('moveQueuedFolder')

@@ -52,7 +52,7 @@ import {
 } from './BookTranslator'
 import { warmOnEngineChange } from './EngineWarmup'
 import { MangaTranslation } from './MangaTranslation'
-import { firstPage, isValidFolderName, listPages, type MangaPage } from './MangaPages'
+import { firstPage, isValidFolderName, listPages, type MangaPage, pagesFrom } from './MangaPages'
 import { added, emptyQueue, finishedOne, held, moved, removed, reopened, taken } from './MangaQueue'
 import { type MangaWorker, MangaRuntime, RunEvent, type RunHandle } from './MangaRuntime'
 import { workerOptions } from './MangaOptions'
@@ -203,6 +203,8 @@ export const recentPages = (
   ]
 }
 
+type WantedFolder = Pick<QueuedFolder, 'folder' | 'retryPages' | 'redoBefore'>
+
 interface Ready {
   readonly settings: MangaSettings
   readonly presetName: string
@@ -342,8 +344,19 @@ export const MangaRpcLive = MangaRpc.toLayer(
       }),
     )
 
-    const pagesOf = (folder: string, settings: MangaSettings) =>
-      listPages(folder.trim(), settings).pipe(Effect.provideContext(files))
+    /** Removes a page's translations in other formats, now that its new one is saved. */
+    const replaceOthers = Effect.fnUntraced(
+      function* (page: MangaPage | undefined) {
+        if (page?.replaces === undefined || !(yield* fs.exists(page.output))) {
+          return
+        }
+
+        yield* Effect.forEach(page.replaces, (file) => fs.remove(file, { force: true }), {
+          discard: true,
+        })
+      },
+      Effect.ignore({ log: 'Warn' }),
+    )
 
     /** Copies translations from where Wenbu 0.8 kept them, so Galleries finds them too. */
     const bringOver = Effect.fnUntraced(function* (pages: ReadonlyArray<MangaPage>) {
@@ -588,6 +601,7 @@ export const MangaRpcLive = MangaRpc.toLayer(
 
                 return Effect.logDebug('Manga page done').pipe(
                   Effect.annotateLogs({ page, regions }),
+                  Effect.andThen(replaceOthers(pages[page])),
                   Effect.andThen(finishPage(page, { status: 'done', regions })),
                   Effect.andThen(translateGathered(books.settle(page))),
                 )
@@ -745,22 +759,29 @@ export const MangaRpcLive = MangaRpc.toLayer(
     })
 
     const wantedPages = (
-      { retryPages }: Pick<QueuedFolder, 'retryPages'>,
+      { retryPages, redoBefore }: WantedFolder,
       settings: MangaSettings,
       pages: ReadonlyArray<MangaPage>,
     ) => {
-      if (retryPages !== undefined) {
-        return pages.filter((page) => !page.translated || retryPages.includes(page.name))
+      if (redoBefore !== undefined) {
+        return pagesFrom(pages, redoBefore).pipe(Effect.provideContext(files))
       }
 
-      return settings.existingPages === 'skip' ? pages.filter((page) => !page.translated) : pages
+      if (retryPages !== undefined) {
+        return Effect.succeed(
+          pages.filter((page) => !page.translated || retryPages.includes(page.name)),
+        )
+      }
+
+      return Effect.succeed(
+        settings.existingPages === 'skip' ? pages.filter((page) => !page.translated) : pages,
+      )
     }
 
-    const pagesFor = Effect.fnUntraced(function* (
-      { folder, retryPages }: Pick<QueuedFolder, 'folder' | 'retryPages'>,
-      settings: MangaSettings,
-    ) {
-      const { outputFolder, pages } = yield* pagesOf(folder, settings)
+    const pagesFor = Effect.fnUntraced(function* (wanted: WantedFolder, settings: MangaSettings) {
+      const { outputFolder, pages } = yield* listPages(wanted.folder.trim(), settings, {
+        subfolders: wanted.redoBefore === undefined,
+      }).pipe(Effect.provideContext(files))
 
       if (pages.length === 0) {
         return yield* new MangaError({
@@ -769,7 +790,7 @@ export const MangaRpcLive = MangaRpc.toLayer(
         })
       }
 
-      return { outputFolder, pages, todo: wantedPages({ retryPages }, settings, pages) }
+      return { outputFolder, pages, todo: yield* wantedPages(wanted, settings, pages) }
     })
 
     const newRun = Effect.fnUntraced(function* (
@@ -790,6 +811,7 @@ export const MangaRpcLive = MangaRpc.toLayer(
         ...(cover === undefined ? {} : { cover }),
         status: 'running',
         startedAt: yield* now,
+        ...(queued.redoBefore === undefined ? {} : { redoBefore: queued.redoBefore }),
         presetName,
         targetLanguage: settings.targetLanguage,
         pages: details.pages,
@@ -966,10 +988,7 @@ export const MangaRpcLive = MangaRpc.toLayer(
 
     yield* Effect.forkScoped(Effect.forever(translateNext))
 
-    const enqueue = Effect.fnUntraced(function* (
-      wanted: Pick<QueuedFolder, 'folder' | 'retryPages'>,
-      settings: MangaSettings,
-    ) {
+    const enqueue = Effect.fnUntraced(function* (wanted: WantedFolder, settings: MangaSettings) {
       const { pages, todo } = yield* pagesFor(wanted, settings)
       const path = Context.get(files, Path.Path)
       const cover = pages[0]?.source
@@ -1027,9 +1046,17 @@ export const MangaRpcLive = MangaRpc.toLayer(
       }
 
       yield* enqueue(
-        { folder: run.folder, retryPages: run.problems.map((problem) => problem.page) },
+        run.redoBefore === undefined
+          ? { folder: run.folder, retryPages: run.problems.map((problem) => problem.page) }
+          : { folder: run.folder, redoBefore: run.redoBefore },
         settings,
       )
+    })
+
+    const retranslate = Effect.fn('Manga.retranslate')(function* (folder: string) {
+      const { settings } = yield* readyToRun
+
+      yield* enqueue({ folder: folder.trim(), redoBefore: yield* now }, settings)
     })
 
     const cancel = Effect.fn('Manga.cancel')(function* (runId: string) {
@@ -1093,6 +1120,7 @@ export const MangaRpcLive = MangaRpc.toLayer(
         return clean
       }),
       addMangaFolders: ({ folders }) => add(folders),
+      retranslateMangaFolder: ({ folder }) => retranslate(folder),
       retryMangaRun: ({ runId }) => retry(runId),
       moveQueuedFolder: ({ queuedId, to }) =>
         SubscriptionRef.update(queue, (current) => moved(current, queuedId, to)),
