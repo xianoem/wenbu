@@ -19,6 +19,7 @@
 
 #include "CleanPlan.hpp"
 #include "DbBoxes.hpp"
+#include "Detector.hpp"
 #include "Images.hpp"
 #include "Inpaint.hpp"
 #include "Colours.hpp"
@@ -284,6 +285,59 @@ void merge(const std::filesystem::path& fixtures) {
 
     std::sort(found.begin(), found.end());
     check(found == known, "finds the same blocks from the raw detection lines");
+}
+
+void detectorInput() {
+    const auto drawn = [](int width, int height) {
+        engine::Rgb page{width, height, std::vector<uint8_t>(static_cast<size_t>(width) * height * 3, 250)};
+
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                if ((x / 9 + y / 14) % 5 == 0) {
+                    std::fill_n(&page.data[(static_cast<size_t>(y) * width + x) * 3], 3, static_cast<uint8_t>(20 + x % 40));
+                }
+            }
+        }
+
+        return page;
+    };
+    const auto matOf = [](const engine::Rgb& page) {
+        return cv::Mat(page.height, page.width, CV_8UC3, const_cast<uint8_t*>(page.data.data()));
+    };
+    // Whether the input holds the first row of an image, scaled to -1..1.
+    const auto holds = [](const engine::DetectorInput& input, const cv::Mat& image) {
+        bool same = true;
+
+        for (int x = 0; x < image.cols; x++) {
+            same = same && input.pixels[static_cast<size_t>(x)] == static_cast<float>(image.at<cv::Vec3b>(0, x)[0]) / 127.5f - 1.0f;
+        }
+
+        return same;
+    };
+    const auto filteredFirst = [&](const engine::Rgb& page, int width) {
+        cv::Mat filtered;
+        cv::Mat scaled;
+
+        cv::bilateralFilter(matOf(page), filtered, 17, 80, 80);
+        cv::resize(filtered, scaled, cv::Size(width, 2048), 0, 0, cv::INTER_LINEAR);
+
+        return scaled;
+    };
+    const engine::Rgb large = drawn(3072, 4096);
+    const engine::DetectorInput input = engine::Detector::prepare(large);
+    cv::Mat shrunk;
+    cv::Mat filtered;
+
+    cv::resize(matOf(large), shrunk, cv::Size(1536, 2048), 0, 0, cv::INTER_LINEAR);
+    cv::bilateralFilter(shrunk, filtered, 9, 80, 40);
+    check(holds(input, filtered), "filters a large scan once it is small");
+    check(input.pageWidth == 3072 && input.ratio == 0.5, "still places its text on the large scan");
+
+    const engine::Rgb usual = drawn(1500, 2100);
+    const engine::Rgb strip = drawn(700, 5000);
+
+    check(holds(engine::Detector::prepare(usual), filteredFirst(usual, 1463)), "filters a usual page before it is scaled");
+    check(holds(engine::Detector::prepare(strip), filteredFirst(strip, 287)), "filters a long strip before it is scaled");
 }
 
 void readingOrder(const std::filesystem::path& fixtures) {
@@ -1108,6 +1162,7 @@ int main(int argc, char** argv) {
     guarded("panels", [&] { panels(fixtures); });
     guarded("merge", [&] { merge(fixtures); });
     guarded("reading order", [&] { readingOrder(fixtures); });
+    guarded("detector input", [] { detectorInput(); });
     guarded("refinement", [&] { refinement(fixtures); });
     guarded("resizing", [&] { resizing(fixtures); });
     guarded("reader input", [&] { readerInput(fixtures); });

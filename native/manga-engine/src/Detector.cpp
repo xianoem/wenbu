@@ -15,6 +15,10 @@ namespace {
 constexpr int detectSize = 2048;
 constexpr int multiple = 256;
 constexpr int minimumSide = 400;
+constexpr int filterSize = 17;
+constexpr double filterColour = 80;
+constexpr double filterSpace = 80;
+constexpr double shrinkFirst = 0.5;
 
 // _add_border: small pages sit in the top-left corner of a black square.
 cv::Mat withBorder(const cv::Mat& image) {
@@ -109,8 +113,17 @@ DetectorInput Detector::prepare(const Rgb& page) {
     cv::Mat filtered;
     cv::Mat small;
 
-    cv::bilateralFilter(image, filtered, 17, 80, 80);
-    cv::resize(filtered, small, cv::Size(targetWidth, targetHeight), 0, 0, cv::INTER_LINEAR);
+    // A large scan is filtered once it is small, by a filter as much smaller, which finds the same text in a
+    // fraction of the time. On smaller pages, or a long strip, faint text would get lost.
+    if (input.ratio <= shrinkFirst && std::min(targetWidth, targetHeight) >= minimumSide) {
+        const int diameter = std::max(3, static_cast<int>(std::lround(filterSize * input.ratio)) | 1);
+
+        cv::resize(image, filtered, cv::Size(targetWidth, targetHeight), 0, 0, cv::INTER_LINEAR);
+        cv::bilateralFilter(filtered, small, diameter, filterColour, filterSpace * input.ratio);
+    } else {
+        cv::bilateralFilter(image, filtered, filterSize, filterColour, filterSpace);
+        cv::resize(filtered, small, cv::Size(targetWidth, targetHeight), 0, 0, cv::INTER_LINEAR);
+    }
 
     input.padHeight = padOf(targetHeight);
     input.padWidth = padOf(targetWidth);
